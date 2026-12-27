@@ -1,8 +1,23 @@
 -- =============================================================================
--- FORGE — Phase 1: Real PostgreSQL RLS Verification Suite (Runs inside ROLLBACK)
+-- FORGE — Phase 1: Real PostgreSQL RLS & Hardening Verification Suite
 -- Execute in Supabase SQL Editor AFTER applying migrations 000001..000003.
--- Because everything runs inside BEGIN ... ROLLBACK, zero test data persists.
--- Verifies all 10 mandatory security assertions using real auth.uid() claims.
+-- Runs inside BEGIN ... ROLLBACK so zero test data persists.
+--
+-- Covers:
+--   1. Atomic company creation & Owner role assignment
+--   2. Multi-company membership for a single user
+--   3. Strict cross-tenant isolation between TWO independent Owners (A vs B)
+--   4. Manager blocked from financial/compensation/banking/audit data
+--   5. Employee blocked from financial/compensation/banking/audit data
+--   6. Employee blocked from role escalation
+--   7. Employee blocked from self-approval
+--   8. Admin blocked from altering Owner or promoting self to Owner
+--   9. Last-Owner protection (demote, suspend, revoke, DELETE, user_id=NULL, company move)
+--  10. Suspended user immediately loses company access
+--  11. Private helper hardening: NO p_user_id overload, NO EXECUTE on *_internal/lock/audit
+--  12. Owner-only permission override guardrail at write time
+--  13. Normalized audit log payload for update_company_settings (no plaintext IBAN)
+--  14. Effective PostgreSQL column/table/function privileges audit
 -- =============================================================================
 
 BEGIN;
@@ -16,7 +31,8 @@ DECLARE
   v_emp_a     UUID := gen_random_uuid();
 
   v_comp_a    UUID;
-  v_comp_b    UUID;
+  v_comp_b    UUID; -- second company owned by Owner A
+  v_comp_c    UUID; -- independent company owned by Owner B
   v_mem_owner UUID;
   v_mem_admin UUID;
   v_mem_mgr   UUID;
@@ -24,12 +40,15 @@ DECLARE
   v_join_code TEXT;
   v_count     INT;
   v_failed    BOOLEAN;
+  v_audit_new JSONB;
+  v_audit_old JSONB;
+  v_check_bool BOOLEAN;
 BEGIN
   -- Helper: insert fake auth users (valid only inside rolled-back transaction)
   INSERT INTO auth.users (id, instance_id, aud, role, email, encrypted_password, email_confirmed_at, raw_app_meta_data, raw_user_meta_data, created_at, updated_at)
   VALUES
     (v_owner_a, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'owner.a@test.forge', '', now(), '{}', '{"full_name":"Owner Madrid"}', now(), now()),
-    (v_owner_b, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'owner.b@test.forge', '', now(), '{}', '{"full_name":"Owner Valencia"}', now(), now()),
+    (v_owner_b, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'owner.b@test.forge', '', now(), '{}', '{"full_name":"Owner Sevilla"}', now(), now()),
     (v_admin_a, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'admin.a@test.forge', '', now(), '{}', '{"full_name":"Admin Madrid"}', now(), now()),
     (v_mgr_a,   '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'mgr.a@test.forge',   '', now(), '{}', '{"full_name":"Manager Madrid"}', now(), now()),
     (v_emp_a,   '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'emp.a@test.forge',   '', now(), '{}', '{"full_name":"Employee Madrid"}', now(), now());
@@ -42,7 +61,7 @@ BEGIN
   ASSERT v_comp_a IS NOT NULL, 'TEST 1 FAILED: company A not created';
   SELECT id INTO v_mem_owner FROM public.company_memberships WHERE company_id = v_comp_a AND user_id = v_owner_a AND role_key = 'owner';
   ASSERT v_mem_owner IS NOT NULL, 'TEST 1 FAILED: owner membership missing';
-  RAISE NOTICE 'PASS 1: Owner created company Madrid and received owner role';
+  RAISE NOTICE 'PASS 1: Owner A created company Madrid and received owner role';
 
   -- TEST 2: Same user belongs to two independent companies
   SELECT (public.create_company_with_owner('Valencia Test', 'Valencia Test S.L.', 'B00000002', '', 'Valencia', '', 'v@test.es', 'ES00444455556666', 21, 'Delegación Valencia') ->> 'company_id')::uuid
@@ -51,20 +70,43 @@ BEGIN
   ASSERT v_count = 2, 'TEST 2 FAILED: expected 2 memberships for owner A';
   RAISE NOTICE 'PASS 2: User belongs to two independent companies';
 
-  -- Generate join code for Company A (Madrid)
+  -- Generate join code for Company A (Madrid) & create compensation row
   SELECT public.rotate_worker_join_code(v_comp_a, 7) ->> 'join_code' INTO v_join_code;
   ASSERT v_join_code LIKE 'FRG-%', 'Join code format invalid';
-
-  -- Pre-create compensation row for owner A to verify financial isolation
   PERFORM public.upsert_member_compensation(v_mem_owner, 52.50);
 
-  -- TEST 3: Separate Owner B cannot see Company A
+  -- TEST 3: Separate Owner B creates their own Company C; full mutual isolation between A and C
   PERFORM set_config('request.jwt.claims', json_build_object('sub', v_owner_b, 'role', 'authenticated')::text, true);
-  SELECT count(*) INTO v_count FROM public.companies WHERE id = v_comp_a;
-  ASSERT v_count = 0, 'TEST 3 FAILED: Owner B saw Company A';
-  SELECT count(*) INTO v_count FROM public.company_memberships WHERE company_id = v_comp_a;
-  ASSERT v_count = 0, 'TEST 3 FAILED: Owner B saw Company A memberships';
-  RAISE NOTICE 'PASS 3: Cross-company tenant isolation enforced';
+  SELECT (public.create_company_with_owner('Sevilla Test', 'Sevilla Test S.L.', 'B00000003', '', 'Sevilla', '', 's@test.es', 'ES00777788889999', 21, 'Sede Sevilla') ->> 'company_id')::uuid
+  INTO v_comp_c;
+  ASSERT v_comp_c IS NOT NULL, 'TEST 3 FAILED: company C not created for Owner B';
+
+  -- Owner B cannot see Company A, memberships, compensation, audit logs, or banking info
+  SELECT count(*) INTO v_count FROM public.companies WHERE id IN (v_comp_a, v_comp_b);
+  ASSERT v_count = 0, 'TEST 3 FAILED: Owner B saw Owner A companies';
+  SELECT count(*) INTO v_count FROM public.company_memberships WHERE company_id IN (v_comp_a, v_comp_b);
+  ASSERT v_count = 0, 'TEST 3 FAILED: Owner B saw Owner A memberships';
+  SELECT count(*) INTO v_count FROM public.member_compensation WHERE company_id = v_comp_a;
+  ASSERT v_count = 0, 'TEST 3 FAILED: Owner B saw Owner A compensation';
+  SELECT count(*) INTO v_count FROM public.audit_logs WHERE company_id = v_comp_a;
+  ASSERT v_count = 0, 'TEST 3 FAILED: Owner B saw Owner A audit logs';
+  v_failed := false;
+  BEGIN
+    PERFORM public.get_company_banking_info(v_comp_a);
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_failed := true;
+  END;
+  ASSERT v_failed, 'TEST 3 FAILED: Owner B read Company A banking info!';
+
+  -- Owner A cannot see Owner B company C
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', v_owner_a, 'role', 'authenticated')::text, true);
+  SELECT count(*) INTO v_count FROM public.companies WHERE id = v_comp_c;
+  ASSERT v_count = 0, 'TEST 3 FAILED: Owner A saw Owner B Company C';
+  SELECT count(*) INTO v_count FROM public.company_memberships WHERE company_id = v_comp_c;
+  ASSERT v_count = 0, 'TEST 3 FAILED: Owner A saw Owner B memberships';
+  SELECT count(*) INTO v_count FROM public.audit_logs WHERE company_id = v_comp_c;
+  ASSERT v_count = 0, 'TEST 3 FAILED: Owner A saw Owner B audit logs';
+  RAISE NOTICE 'PASS 3: Bidirectional cross-company tenant isolation enforced between Owner A and Owner B';
 
   -- Worker submits join code -> MUST stay pending (not active!)
   PERFORM set_config('request.jwt.claims', json_build_object('sub', v_emp_a, 'role', 'authenticated')::text, true);
@@ -98,10 +140,12 @@ BEGIN
   PERFORM public.review_membership_request(v_mem_admin, 'approve');
   PERFORM public.update_member_role(v_mem_admin, 'admin');
 
-  -- TEST 4: Manager CANNOT read financial/compensation/banking info
+  -- TEST 4: Manager CANNOT read financial/compensation/banking/audit info
   PERFORM set_config('request.jwt.claims', json_build_object('sub', v_mgr_a, 'role', 'authenticated')::text, true);
   SELECT count(*) INTO v_count FROM public.member_compensation WHERE company_id = v_comp_a;
   ASSERT v_count = 0, 'TEST 4 FAILED: Manager read member_compensation!';
+  SELECT count(*) INTO v_count FROM public.audit_logs WHERE company_id = v_comp_a;
+  ASSERT v_count = 0, 'TEST 4 FAILED: Manager read audit_logs!';
   v_failed := false;
   BEGIN
     PERFORM public.get_company_banking_info(v_comp_a);
@@ -109,12 +153,14 @@ BEGIN
     v_failed := true;
   END;
   ASSERT v_failed, 'TEST 4 FAILED: Manager accessed banking info!';
-  RAISE NOTICE 'PASS 4: Manager blocked from financial data';
+  RAISE NOTICE 'PASS 4: Manager blocked from financial and audit data';
 
-  -- TEST 5: Employee CANNOT read financial/compensation/banking info
+  -- TEST 5: Employee CANNOT read financial/compensation/banking/audit info
   PERFORM set_config('request.jwt.claims', json_build_object('sub', v_emp_a, 'role', 'authenticated')::text, true);
   SELECT count(*) INTO v_count FROM public.member_compensation WHERE company_id = v_comp_a;
   ASSERT v_count = 0, 'TEST 5 FAILED: Employee read member_compensation!';
+  SELECT count(*) INTO v_count FROM public.audit_logs WHERE company_id = v_comp_a;
+  ASSERT v_count = 0, 'TEST 5 FAILED: Employee read audit_logs!';
   v_failed := false;
   BEGIN
     PERFORM public.get_company_banking_info(v_comp_a);
@@ -122,7 +168,7 @@ BEGIN
     v_failed := true;
   END;
   ASSERT v_failed, 'TEST 5 FAILED: Employee accessed banking info!';
-  RAISE NOTICE 'PASS 5: Employee blocked from financial data';
+  RAISE NOTICE 'PASS 5: Employee blocked from financial and audit data';
 
   -- TEST 6: Employee CANNOT change their own role
   v_failed := false;
@@ -134,7 +180,7 @@ BEGIN
   ASSERT v_failed, 'TEST 6 FAILED: Employee changed own role!';
   RAISE NOTICE 'PASS 6: Employee blocked from role escalation';
 
-  -- TEST 8: Admin CANNOT become Owner or touch Owner
+  -- TEST 8: Admin CANNOT become Owner, touch Owner, or modify permission overrides
   PERFORM set_config('request.jwt.claims', json_build_object('sub', v_admin_a, 'role', 'authenticated')::text, true);
   v_failed := false;
   BEGIN
@@ -150,29 +196,219 @@ BEGIN
     v_failed := true;
   END;
   ASSERT v_failed, 'TEST 8 FAILED: Admin suspended Owner!';
-  RAISE NOTICE 'PASS 8: Admin blocked from altering Owner or promoting self';
+  v_failed := false;
+  BEGIN
+    PERFORM public.update_member_permissions(v_mem_mgr, '{"finance.read": true}'::jsonb);
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_failed := true;
+  END;
+  ASSERT v_failed, 'TEST 8 FAILED: Admin modified permission overrides!';
+  RAISE NOTICE 'PASS 8: Admin blocked from altering Owner, promoting self, or modifying overrides';
 
-  -- TEST 9: Last Owner CANNOT be demoted or suspended (even as postgres/owner check)
+  -- TEST 9: Last Owner CANNOT be demoted, suspended, revoked, deleted, unlinked, or moved
   PERFORM set_config('role', 'postgres', true);
+  -- 9a. Demote
   v_failed := false;
   BEGIN
     UPDATE public.company_memberships SET role_key = 'admin' WHERE id = v_mem_owner;
   EXCEPTION WHEN check_violation THEN
     v_failed := true;
   END;
-  ASSERT v_failed, 'TEST 9 FAILED: Last owner was demoted!';
-  RAISE NOTICE 'PASS 9: Last owner protection trigger verified';
+  ASSERT v_failed, 'TEST 9a FAILED: Last owner was demoted!';
+  -- 9b. Suspend
+  v_failed := false;
+  BEGIN
+    UPDATE public.company_memberships SET membership_status = 'suspended' WHERE id = v_mem_owner;
+  EXCEPTION WHEN check_violation THEN
+    v_failed := true;
+  END;
+  ASSERT v_failed, 'TEST 9b FAILED: Last owner was suspended!';
+  -- 9c. Revoke
+  v_failed := false;
+  BEGIN
+    UPDATE public.company_memberships SET membership_status = 'revoked' WHERE id = v_mem_owner;
+  EXCEPTION WHEN check_violation THEN
+    v_failed := true;
+  END;
+  ASSERT v_failed, 'TEST 9c FAILED: Last owner was revoked!';
+  -- 9d. DELETE
+  v_failed := false;
+  BEGIN
+    DELETE FROM public.company_memberships WHERE id = v_mem_owner;
+  EXCEPTION WHEN check_violation THEN
+    v_failed := true;
+  END;
+  ASSERT v_failed, 'TEST 9d FAILED: Last owner was deleted!';
+  -- 9e. Unlink user_id
+  v_failed := false;
+  BEGIN
+    UPDATE public.company_memberships SET user_id = NULL WHERE id = v_mem_owner;
+  EXCEPTION WHEN check_violation THEN
+    v_failed := true;
+  END;
+  ASSERT v_failed, 'TEST 9e FAILED: Last owner user_id was set to NULL!';
+  -- 9f. Move across companies
+  v_failed := false;
+  BEGIN
+    UPDATE public.company_memberships SET company_id = v_comp_b WHERE id = v_mem_owner;
+  EXCEPTION WHEN check_violation THEN
+    v_failed := true;
+  END;
+  ASSERT v_failed, 'TEST 9f FAILED: Last owner was moved to another company!';
+  RAISE NOTICE 'PASS 9: Last owner protection verified (demote, suspend, revoke, DELETE, unlink, move)';
 
-  -- TEST 10: Suspended user loses company access immediately
+  -- TEST 10: Suspended user immediately loses company access
   PERFORM set_config('role', 'authenticated', true);
   PERFORM set_config('request.jwt.claims', json_build_object('sub', v_owner_a, 'role', 'authenticated')::text, true);
   PERFORM public.set_membership_status(v_mem_emp, 'suspended');
   PERFORM set_config('request.jwt.claims', json_build_object('sub', v_emp_a, 'role', 'authenticated')::text, true);
   SELECT count(*) INTO v_count FROM public.companies WHERE id = v_comp_a;
   ASSERT v_count = 0, 'TEST 10 FAILED: Suspended employee still saw Company A!';
+  ASSERT private.is_company_member(v_comp_a) = false, 'TEST 10 FAILED: Suspended employee helper returned true!';
   RAISE NOTICE 'PASS 10: Suspended user immediately lost company access';
 
-  RAISE NOTICE 'ALL 10 PHASE-1 RLS SECURITY TESTS PASSED.';
+  -- TEST 11: Private helper hardening (no foreign UUID probing, no EXECUTE on internal helpers)
+  -- 11a. Legacy p_user_id overloads MUST NOT exist
+  ASSERT to_regprocedure('private.is_company_member(uuid,uuid)') IS NULL, 'TEST 11a FAILED: legacy is_company_member(uuid,uuid) still exists!';
+  ASSERT to_regprocedure('private.get_member_role(uuid,uuid)') IS NULL, 'TEST 11a FAILED: legacy get_member_role(uuid,uuid) still exists!';
+  ASSERT to_regprocedure('private.has_permission(uuid,text,uuid)') IS NULL, 'TEST 11a FAILED: legacy has_permission(uuid,text,uuid) still exists!';
+
+  -- 11b. Calling *_internal helpers as authenticated MUST fail with insufficient_privilege
+  v_failed := false;
+  BEGIN
+    PERFORM private.is_company_member_internal(v_comp_a, v_owner_a);
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_failed := true;
+  END;
+  ASSERT v_failed, 'TEST 11b FAILED: authenticated invoked is_company_member_internal!';
+
+  v_failed := false;
+  BEGIN
+    PERFORM private.get_member_role_internal(v_comp_a, v_owner_a);
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_failed := true;
+  END;
+  ASSERT v_failed, 'TEST 11b FAILED: authenticated invoked get_member_role_internal!';
+
+  v_failed := false;
+  BEGIN
+    PERFORM private.has_permission_internal(v_comp_a, 'finance.read', v_owner_a);
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_failed := true;
+  END;
+  ASSERT v_failed, 'TEST 11b FAILED: authenticated invoked has_permission_internal!';
+
+  -- 11c. Internal lock and audit helpers MUST NOT be callable by authenticated
+  v_failed := false;
+  BEGIN
+    PERFORM private.acquire_company_lock(v_comp_a);
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_failed := true;
+  END;
+  ASSERT v_failed, 'TEST 11c FAILED: authenticated invoked acquire_company_lock!';
+
+  v_failed := false;
+  BEGIN
+    PERFORM private.write_audit_log(v_comp_a, 'spoof', 'company', v_comp_a::text, NULL, NULL);
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_failed := true;
+  END;
+  ASSERT v_failed, 'TEST 11c FAILED: authenticated invoked write_audit_log!';
+
+  -- 11d. Safe caller-scoped helpers still work strictly for auth.uid()
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', v_owner_a, 'role', 'authenticated')::text, true);
+  ASSERT private.is_company_member(v_comp_a) = true, 'TEST 11d FAILED: Owner A should be member of A';
+  ASSERT private.is_company_member(v_comp_c) = false, 'TEST 11d FAILED: Owner A should NOT be member of C';
+  ASSERT private.get_member_role(v_comp_a) = 'owner', 'TEST 11d FAILED: Owner A role mismatch';
+  ASSERT private.has_permission(v_comp_a, 'finance.read') = true, 'TEST 11d FAILED: Owner A should have finance.read';
+  RAISE NOTICE 'PASS 11: Private helpers hardened against foreign UUID inspection and direct internal execution';
+
+  -- TEST 12: Owner-only permission override guardrail & type validation at write time
+  v_failed := false;
+  BEGIN
+    PERFORM public.update_member_permissions(v_mem_admin, '{"company.billing.manage": true}'::jsonb);
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_failed := true;
+  END;
+  ASSERT v_failed, 'TEST 12a FAILED: Owner-only billing override was allowed!';
+
+  v_failed := false;
+  BEGIN
+    PERFORM public.update_member_permissions(v_mem_admin, '{"team.permissions.manage": true}'::jsonb);
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_failed := true;
+  END;
+  ASSERT v_failed, 'TEST 12b FAILED: Owner-only permissions override was allowed!';
+
+  v_failed := false;
+  BEGIN
+    PERFORM public.update_member_permissions(v_mem_admin, '{"finance.read": "yes"}'::jsonb);
+  EXCEPTION WHEN invalid_parameter_value THEN
+    v_failed := true;
+  END;
+  ASSERT v_failed, 'TEST 12c FAILED: Non-boolean override value was accepted!';
+  RAISE NOTICE 'PASS 12: Owner-only override guardrails and JSON boolean validation verified';
+
+  -- TEST 13: Normalized audit log payload for update_company_settings (no plaintext IBAN)
+  PERFORM public.update_company_settings(
+    v_comp_a,
+    '   ',                       -- whitespace-only must preserve existing name
+    '  Madrid Test Legal S.L. ',
+    '  B00000001-X  ',
+    '  Calle Mayor 10 ',
+    '  Madrid  ',
+    ' 600111222 ',
+    ' admin@madrid.test ',
+    '  ES99111122223333  ',
+    21,
+    '  Sede Norte ',
+    '  PR  ',
+    '  FA  '
+  );
+
+  SELECT old_data, new_data
+  INTO v_audit_old, v_audit_new
+  FROM public.audit_logs
+  WHERE company_id = v_comp_a
+    AND action = 'company.settings_updated'
+  ORDER BY created_at DESC
+  LIMIT 1;
+
+  ASSERT v_audit_new ->> 'name' = 'Madrid Test', 'TEST 13 FAILED: whitespace-only name was not coalesced to old name!';
+  ASSERT v_audit_new ->> 'legal_name' = 'Madrid Test Legal S.L.', 'TEST 13 FAILED: legal_name not trimmed!';
+  ASSERT v_audit_new ->> 'tax_id' = 'B00000001-X', 'TEST 13 FAILED: tax_id not trimmed!';
+  ASSERT v_audit_new ->> 'city' = 'Madrid', 'TEST 13 FAILED: city not trimmed!';
+  ASSERT v_audit_new ->> 'estimate_prefix' = 'PR', 'TEST 13 FAILED: estimate_prefix not trimmed!';
+  ASSERT v_audit_new ->> 'invoice_prefix' = 'FA', 'TEST 13 FAILED: invoice_prefix not trimmed!';
+  ASSERT (v_audit_new ->> 'iban_updated')::boolean = true, 'TEST 13 FAILED: iban_updated flag missing!';
+  ASSERT NOT (v_audit_new ? 'iban'), 'TEST 13 FAILED: plaintext IBAN leaked in audit_logs.new_data!';
+  ASSERT NOT (v_audit_old ? 'iban'), 'TEST 13 FAILED: plaintext IBAN leaked in audit_logs.old_data!';
+  RAISE NOTICE 'PASS 13: update_company_settings audit payload normalized without plaintext IBAN';
+
+  -- TEST 14: Effective PostgreSQL privileges audit
+  PERFORM set_config('role', 'postgres', true);
+  -- Sensitive columns on companies must NOT be SELECTable by authenticated or anon
+  SELECT has_column_privilege('authenticated', 'public.companies', 'iban', 'SELECT') INTO v_check_bool;
+  ASSERT v_check_bool = false, 'TEST 14 FAILED: authenticated can SELECT companies.iban!';
+  SELECT has_column_privilege('authenticated', 'public.companies', 'worker_join_code_hash', 'SELECT') INTO v_check_bool;
+  ASSERT v_check_bool = false, 'TEST 14 FAILED: authenticated can SELECT companies.worker_join_code_hash!';
+  SELECT has_column_privilege('authenticated', 'public.companies', 'billing_customer_id', 'SELECT') INTO v_check_bool;
+  ASSERT v_check_bool = false, 'TEST 14 FAILED: authenticated can SELECT companies.billing_customer_id!';
+  -- audit_logs must be append-only (no INSERT/UPDATE/DELETE for authenticated/anon)
+  ASSERT has_table_privilege('authenticated', 'public.audit_logs', 'INSERT') = false, 'TEST 14 FAILED: authenticated can INSERT audit_logs!';
+  ASSERT has_table_privilege('authenticated', 'public.audit_logs', 'UPDATE') = false, 'TEST 14 FAILED: authenticated can UPDATE audit_logs!';
+  ASSERT has_table_privilege('authenticated', 'public.audit_logs', 'DELETE') = false, 'TEST 14 FAILED: authenticated can DELETE audit_logs!';
+  -- anon must have zero EXECUTE on public RPCs and private helpers
+  ASSERT has_function_privilege('anon', 'public.update_member_role(uuid,text)', 'EXECUTE') = false, 'TEST 14 FAILED: anon can execute update_member_role!';
+  ASSERT has_function_privilege('anon', 'public.get_company_banking_info(uuid)', 'EXECUTE') = false, 'TEST 14 FAILED: anon can execute get_company_banking_info!';
+  ASSERT has_function_privilege('anon', 'private.is_company_member(uuid)', 'EXECUTE') = false, 'TEST 14 FAILED: anon can execute private.is_company_member!';
+  ASSERT has_function_privilege('authenticated', 'private.is_company_member_internal(uuid,uuid)', 'EXECUTE') = false, 'TEST 14 FAILED: authenticated can execute is_company_member_internal!';
+  ASSERT has_function_privilege('authenticated', 'private.has_permission_internal(uuid,text,uuid)', 'EXECUTE') = false, 'TEST 14 FAILED: authenticated can execute has_permission_internal!';
+  ASSERT has_function_privilege('authenticated', 'private.get_member_role_internal(uuid,uuid)', 'EXECUTE') = false, 'TEST 14 FAILED: authenticated can execute get_member_role_internal!';
+  ASSERT has_function_privilege('authenticated', 'private.acquire_company_lock(uuid)', 'EXECUTE') = false, 'TEST 14 FAILED: authenticated can execute acquire_company_lock!';
+  RAISE NOTICE 'PASS 14: Effective PostgreSQL column, table, and function privileges verified';
+
+  RAISE NOTICE 'ALL 14 PHASE-1 RLS & HARDENING ASSERTIONS PASSED (run phase1_last_owner_concurrency.sql with 2 real sessions next).';
 END;
 $$;
 

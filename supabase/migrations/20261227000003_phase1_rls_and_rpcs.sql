@@ -6,8 +6,30 @@
 BEGIN;
 
 -- -----------------------------------------------------------------------------
--- 1. Private helper functions (SECURITY DEFINER, locked search_path = '')
---    Not exposed in public schema; zero RLS recursion.
+-- 1. Drop dependent policies & legacy overloaded helper signatures (idempotent)
+--    Ensures upgrading from earlier Phase 1 revisions never fails on dependencies
+--    or leaves callable p_user_id overloads exposed to authenticated users.
+-- -----------------------------------------------------------------------------
+DROP POLICY IF EXISTS roles_read_authenticated            ON public.roles;
+DROP POLICY IF EXISTS permissions_read_authenticated      ON public.permissions;
+DROP POLICY IF EXISTS role_permissions_read_authenticated ON public.role_permissions;
+DROP POLICY IF EXISTS profiles_select_self                ON public.profiles;
+DROP POLICY IF EXISTS profiles_update_self                ON public.profiles;
+DROP POLICY IF EXISTS companies_select_member             ON public.companies;
+DROP POLICY IF EXISTS memberships_select_self_or_team_reader ON public.company_memberships;
+DROP POLICY IF EXISTS compensation_select_authorized      ON public.member_compensation;
+DROP POLICY IF EXISTS invitations_select_authorized       ON public.employee_invitations;
+DROP POLICY IF EXISTS audit_logs_select_authorized        ON public.audit_logs;
+
+-- Remove old p_user_id overloads so authenticated users can never query arbitrary UUIDs
+DROP FUNCTION IF EXISTS private.is_company_member(UUID, UUID);
+DROP FUNCTION IF EXISTS private.get_member_role(UUID, UUID);
+DROP FUNCTION IF EXISTS private.has_permission(UUID, TEXT, UUID);
+
+-- -----------------------------------------------------------------------------
+-- 2. Private internal helpers (SECURITY DEFINER, locked search_path = '')
+--    Strictly NOT executable by PUBLIC, anon, or authenticated.
+--    Callable ONLY from SECURITY DEFINER functions and triggers.
 -- -----------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION private.hash_token(p_raw TEXT)
 RETURNS TEXT
@@ -39,9 +61,31 @@ BEGIN
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION private.is_company_member(
+-- Consistent company-scoped transactional advisory lock.
+-- Lock order across ALL Phase 1 triggers and RPCs:
+--   1. private.acquire_company_lock(company_id)
+--   2. public.companies row lock (FOR UPDATE, when modifying companies)
+--   3. public.company_memberships row lock (ORDER BY id FOR UPDATE)
+--   4. public.employee_invitations row lock (ORDER BY id FOR UPDATE)
+CREATE OR REPLACE FUNCTION private.acquire_company_lock(p_company_id UUID)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  IF p_company_id IS NULL THEN
+    RETURN;
+  END IF;
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended('forge:company_owners:' || p_company_id::text, 0)
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION private.is_company_member_internal(
   p_company_id UUID,
-  p_user_id UUID DEFAULT auth.uid()
+  p_user_id UUID
 )
 RETURNS BOOLEAN
 LANGUAGE sql
@@ -49,18 +93,21 @@ STABLE
 SECURITY DEFINER
 SET search_path = ''
 AS $$
-  SELECT EXISTS (
-    SELECT 1
-    FROM public.company_memberships m
-    WHERE m.company_id = p_company_id
-      AND m.user_id = p_user_id
-      AND m.membership_status = 'active'
-  );
+  SELECT CASE
+    WHEN p_company_id IS NULL OR p_user_id IS NULL THEN false
+    ELSE EXISTS (
+      SELECT 1
+      FROM public.company_memberships m
+      WHERE m.company_id = p_company_id
+        AND m.user_id = p_user_id
+        AND m.membership_status = 'active'
+    )
+  END;
 $$;
 
-CREATE OR REPLACE FUNCTION private.get_member_role(
+CREATE OR REPLACE FUNCTION private.get_member_role_internal(
   p_company_id UUID,
-  p_user_id UUID DEFAULT auth.uid()
+  p_user_id UUID
 )
 RETURNS TEXT
 LANGUAGE sql
@@ -68,18 +115,23 @@ STABLE
 SECURITY DEFINER
 SET search_path = ''
 AS $$
-  SELECT m.role_key
-  FROM public.company_memberships m
-  WHERE m.company_id = p_company_id
-    AND m.user_id = p_user_id
-    AND m.membership_status = 'active'
-  LIMIT 1;
+  SELECT CASE
+    WHEN p_company_id IS NULL OR p_user_id IS NULL THEN NULL
+    ELSE (
+      SELECT m.role_key
+      FROM public.company_memberships m
+      WHERE m.company_id = p_company_id
+        AND m.user_id = p_user_id
+        AND m.membership_status = 'active'
+      LIMIT 1
+    )
+  END;
 $$;
 
-CREATE OR REPLACE FUNCTION private.has_permission(
+CREATE OR REPLACE FUNCTION private.has_permission_internal(
   p_company_id UUID,
   p_permission_key TEXT,
-  p_user_id UUID DEFAULT auth.uid()
+  p_user_id UUID
 )
 RETURNS BOOLEAN
 LANGUAGE plpgsql
@@ -92,7 +144,7 @@ DECLARE
   v_overrides JSONB;
   v_override_val TEXT;
 BEGIN
-  IF p_user_id IS NULL OR p_company_id IS NULL THEN
+  IF p_user_id IS NULL OR p_company_id IS NULL OR p_permission_key IS NULL THEN
     RETURN false;
   END IF;
 
@@ -136,6 +188,44 @@ BEGIN
 END;
 $$;
 
+-- -----------------------------------------------------------------------------
+-- 2b. Caller-scoped helpers (BOUND strictly to auth.uid(); NO p_user_id param)
+--     Safe to execute by `authenticated` for RLS policies and current-user checks.
+--     An authenticated caller can NEVER inspect another user's UUID through these.
+-- -----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION private.is_company_member(p_company_id UUID)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+  SELECT private.is_company_member_internal(p_company_id, auth.uid());
+$$;
+
+CREATE OR REPLACE FUNCTION private.get_member_role(p_company_id UUID)
+RETURNS TEXT
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+  SELECT private.get_member_role_internal(p_company_id, auth.uid());
+$$;
+
+CREATE OR REPLACE FUNCTION private.has_permission(
+  p_company_id UUID,
+  p_permission_key TEXT
+)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+  SELECT private.has_permission_internal(p_company_id, p_permission_key, auth.uid());
+$$;
+
 CREATE OR REPLACE FUNCTION private.write_audit_log(
   p_company_id UUID,
   p_action TEXT,
@@ -154,7 +244,7 @@ DECLARE
   v_role  TEXT;
 BEGIN
   IF p_company_id IS NOT NULL AND v_actor IS NOT NULL THEN
-    v_role := private.get_member_role(p_company_id, v_actor);
+    v_role := private.get_member_role_internal(p_company_id, v_actor);
   END IF;
 
   INSERT INTO public.audit_logs (
@@ -167,10 +257,22 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON ALL FUNCTIONS IN SCHEMA private FROM PUBLIC, anon;
-GRANT EXECUTE ON FUNCTION private.is_company_member(UUID, UUID) TO authenticated;
-GRANT EXECUTE ON FUNCTION private.get_member_role(UUID, UUID) TO authenticated;
-GRANT EXECUTE ON FUNCTION private.has_permission(UUID, TEXT, UUID) TO authenticated;
+-- Revoke ALL functions in private from PUBLIC, anon, AND authenticated first
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA private FROM PUBLIC, anon, authenticated;
+-- Explicit defensive revokes on internal helpers & trigger functions
+REVOKE ALL ON FUNCTION private.set_updated_at() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION private.hash_token(TEXT) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION private.make_initials(TEXT) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION private.acquire_company_lock(UUID) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION private.is_company_member_internal(UUID, UUID) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION private.get_member_role_internal(UUID, UUID) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION private.has_permission_internal(UUID, TEXT, UUID) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION private.write_audit_log(UUID, TEXT, TEXT, TEXT, JSONB, JSONB) FROM PUBLIC, anon, authenticated;
+
+-- Grant ONLY the auth.uid()-scoped helpers required by RLS policies
+GRANT EXECUTE ON FUNCTION private.is_company_member(UUID) TO authenticated;
+GRANT EXECUTE ON FUNCTION private.get_member_role(UUID) TO authenticated;
+GRANT EXECUTE ON FUNCTION private.has_permission(UUID, TEXT) TO authenticated;
 
 -- -----------------------------------------------------------------------------
 -- 2. Auth trigger: automatically create profile when auth.users row is created
@@ -205,7 +307,12 @@ CREATE TRIGGER on_auth_user_created
   FOR EACH ROW EXECUTE FUNCTION private.handle_new_auth_user();
 
 -- -----------------------------------------------------------------------------
--- 3. Integrity triggers: prevent removing / demoting / suspending the last Owner
+-- 3. Integrity triggers: concurrency-safe last-owner protection
+--    Uses company-scoped transactional advisory lock BEFORE counting remaining
+--    active owners so concurrent UPDATE / DELETE / demote / suspend / revoke
+--    cannot both succeed and leave zero owners.
+--    Under REPEATABLE READ, also locks peer owner rows (ORDER BY id FOR UPDATE)
+--    so PostgreSQL fails closed with serialization_failure (40001) on conflict.
 -- -----------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION private.prevent_last_owner_loss()
 RETURNS trigger
@@ -216,11 +323,30 @@ AS $$
 DECLARE
   v_remaining_owners INT;
 BEGIN
-  IF OLD.role_key = 'owner' AND OLD.membership_status = 'active' THEN
+  IF OLD.role_key = 'owner'
+     AND OLD.membership_status = 'active'
+     AND OLD.user_id IS NOT NULL THEN
     IF TG_OP = 'DELETE'
+       OR NEW.company_id <> OLD.company_id
        OR NEW.role_key <> 'owner'
        OR NEW.membership_status <> 'active'
        OR NEW.user_id IS NULL THEN
+      -- Serialize all owner-affecting mutations for this company within the transaction
+      PERFORM private.acquire_company_lock(OLD.company_id);
+
+      -- Close the REPEATABLE READ / snapshot isolation gap by forcing conflict detection
+      IF pg_catalog.current_setting('transaction_isolation', true) IN ('repeatable read', 'serializable') THEN
+        PERFORM 1
+        FROM public.company_memberships m
+        WHERE m.company_id = OLD.company_id
+          AND m.id <> OLD.id
+          AND m.role_key = 'owner'
+          AND m.membership_status = 'active'
+          AND m.user_id IS NOT NULL
+        ORDER BY m.id
+        FOR UPDATE;
+      END IF;
+
       SELECT count(*)
       INTO v_remaining_owners
       FROM public.company_memberships m
@@ -244,6 +370,9 @@ BEGIN
 END;
 $$;
 
+REVOKE ALL ON FUNCTION private.handle_new_auth_user() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION private.prevent_last_owner_loss() FROM PUBLIC, anon, authenticated;
+
 DROP TRIGGER IF EXISTS trg_prevent_last_owner_loss ON public.company_memberships;
 CREATE TRIGGER trg_prevent_last_owner_loss
   BEFORE UPDATE OR DELETE ON public.company_memberships
@@ -258,13 +387,15 @@ SET search_path = ''
 AS $$
 BEGIN
   IF NEW.active_company_id IS NOT NULL
-     AND NOT private.is_company_member(NEW.active_company_id, NEW.id) THEN
+     AND NOT private.is_company_member_internal(NEW.active_company_id, NEW.id) THEN
     RAISE EXCEPTION 'forbidden_active_company: no eres miembro activo de la empresa seleccionada.'
       USING ERRCODE = '42501';
   END IF;
   RETURN NEW;
 END;
 $$;
+
+REVOKE ALL ON FUNCTION private.validate_profile_active_company() FROM PUBLIC, anon, authenticated;
 
 DROP TRIGGER IF EXISTS trg_validate_profile_active_company ON public.profiles;
 CREATE TRIGGER trg_validate_profile_active_company
@@ -529,7 +660,7 @@ BEGIN
 END;
 $$;
 
--- 6.3 Update company settings (fiscal info & prefixes)
+-- 6.3 Update company settings (fiscal info & prefixes) with lock + normalized audit payload
 CREATE OR REPLACE FUNCTION public.update_company_settings(
   p_company_id UUID,
   p_name TEXT,
@@ -551,44 +682,103 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 DECLARE
+  v_actor UUID := auth.uid();
   v_old public.companies%ROWTYPE;
+  v_new public.companies%ROWTYPE;
+  v_name TEXT;
+  v_legal_name TEXT;
+  v_tax_id TEXT;
+  v_address TEXT;
+  v_city TEXT;
+  v_phone TEXT;
+  v_email TEXT;
+  v_iban TEXT;
+  v_iban_updated BOOLEAN := false;
+  v_default_vat NUMERIC;
+  v_branch_label TEXT;
+  v_estimate_prefix TEXT;
+  v_invoice_prefix TEXT;
 BEGIN
-  IF NOT private.has_permission(p_company_id, 'company.settings.manage') THEN
+  IF v_actor IS NULL THEN
+    RAISE EXCEPTION 'unauthenticated' USING ERRCODE = '42501';
+  END IF;
+
+  -- Lock order: (1) company advisory lock -> (2) companies row lock
+  PERFORM private.acquire_company_lock(p_company_id);
+
+  IF NOT private.has_permission_internal(p_company_id, 'company.settings.manage', v_actor) THEN
     RAISE EXCEPTION 'forbidden_company_settings' USING ERRCODE = '42501';
   END IF;
 
-  SELECT * INTO v_old FROM public.companies WHERE id = p_company_id;
+  SELECT * INTO v_old
+  FROM public.companies
+  WHERE id = p_company_id
+  FOR UPDATE;
+
   IF v_old.id IS NULL THEN
     RAISE EXCEPTION 'company_not_found' USING ERRCODE = 'P0002';
   END IF;
 
+  v_name            := coalesce(nullif(trim(coalesce(p_name, '')), ''), v_old.name);
+  v_legal_name      := CASE WHEN p_legal_name IS NULL THEN v_old.legal_name ELSE trim(p_legal_name) END;
+  v_tax_id          := CASE WHEN p_tax_id IS NULL THEN v_old.tax_id ELSE trim(p_tax_id) END;
+  v_address         := CASE WHEN p_address IS NULL THEN v_old.address ELSE trim(p_address) END;
+  v_city            := CASE WHEN p_city IS NULL THEN v_old.city ELSE trim(p_city) END;
+  v_phone           := CASE WHEN p_phone IS NULL THEN v_old.phone ELSE trim(p_phone) END;
+  v_email           := CASE WHEN p_email IS NULL THEN v_old.email ELSE trim(p_email) END;
+  v_default_vat     := coalesce(p_default_vat, v_old.default_vat);
+  v_branch_label    := CASE WHEN p_branch_label IS NULL THEN v_old.branch_label ELSE trim(p_branch_label) END;
+  v_estimate_prefix := coalesce(nullif(trim(coalesce(p_estimate_prefix, '')), ''), v_old.estimate_prefix);
+  v_invoice_prefix  := coalesce(nullif(trim(coalesce(p_invoice_prefix, '')), ''), v_old.invoice_prefix);
+
+  IF p_iban IS NOT NULL AND private.has_permission_internal(p_company_id, 'company.banking.read', v_actor) THEN
+    v_iban := trim(p_iban);
+    v_iban_updated := (v_iban IS DISTINCT FROM v_old.iban);
+  ELSE
+    v_iban := v_old.iban;
+  END IF;
+
   UPDATE public.companies
   SET
-    name            = trim(coalesce(nullif(p_name, ''), v_old.name)),
-    legal_name      = trim(coalesce(p_legal_name, v_old.legal_name)),
-    tax_id          = trim(coalesce(p_tax_id, v_old.tax_id)),
-    address         = trim(coalesce(p_address, v_old.address)),
-    city            = trim(coalesce(p_city, v_old.city)),
-    phone           = trim(coalesce(p_phone, v_old.phone)),
-    email           = trim(coalesce(p_email, v_old.email)),
-    iban            = CASE
-                        WHEN p_iban IS NOT NULL AND private.has_permission(p_company_id, 'company.banking.read')
-                          THEN trim(p_iban)
-                        ELSE v_old.iban
-                      END,
-    default_vat     = coalesce(p_default_vat, v_old.default_vat),
-    branch_label    = trim(coalesce(p_branch_label, v_old.branch_label)),
-    estimate_prefix = trim(coalesce(nullif(p_estimate_prefix, ''), v_old.estimate_prefix)),
-    invoice_prefix  = trim(coalesce(nullif(p_invoice_prefix, ''), v_old.invoice_prefix))
-  WHERE id = p_company_id;
+    name            = v_name,
+    legal_name      = v_legal_name,
+    tax_id          = v_tax_id,
+    address         = v_address,
+    city            = v_city,
+    phone           = v_phone,
+    email           = v_email,
+    iban            = v_iban,
+    default_vat     = v_default_vat,
+    branch_label    = v_branch_label,
+    estimate_prefix = v_estimate_prefix,
+    invoice_prefix  = v_invoice_prefix
+  WHERE id = p_company_id
+  RETURNING * INTO v_new;
 
   PERFORM private.write_audit_log(
     p_company_id,
     'company.settings_updated',
     'company',
     p_company_id::text,
-    jsonb_build_object('name', v_old.name, 'tax_id', v_old.tax_id),
-    jsonb_build_object('name', p_name, 'tax_id', p_tax_id)
+    jsonb_build_object(
+      'name', v_old.name,
+      'legal_name', v_old.legal_name,
+      'tax_id', v_old.tax_id,
+      'city', v_old.city,
+      'default_vat', v_old.default_vat,
+      'estimate_prefix', v_old.estimate_prefix,
+      'invoice_prefix', v_old.invoice_prefix
+    ),
+    jsonb_build_object(
+      'name', v_new.name,
+      'legal_name', v_new.legal_name,
+      'tax_id', v_new.tax_id,
+      'city', v_new.city,
+      'default_vat', v_new.default_vat,
+      'estimate_prefix', v_new.estimate_prefix,
+      'invoice_prefix', v_new.invoice_prefix,
+      'iban_updated', v_iban_updated
+    )
   );
 END;
 $$;
@@ -605,7 +795,7 @@ DECLARE
   v_user_id UUID := auth.uid();
   v_role TEXT;
 BEGIN
-  v_role := private.get_member_role(p_company_id, v_user_id);
+  v_role := private.get_member_role_internal(p_company_id, v_user_id);
   IF v_role IS NULL THEN
     RETURN ARRAY[]::TEXT[];
   END IF;
@@ -614,7 +804,7 @@ BEGIN
     (
       SELECT array_agg(p.key ORDER BY p.key)
       FROM public.permissions p
-      WHERE private.has_permission(p_company_id, p.key, v_user_id)
+      WHERE private.has_permission_internal(p_company_id, p.key, v_user_id)
     ),
     ARRAY[]::TEXT[]
   );
@@ -934,7 +1124,7 @@ END;
 $$;
 
 -- 6.9 Owner / authorized Admin approves or rejects a pending membership request
---     NEVER allows self-approval.
+--     NEVER allows self-approval. Uses consistent company -> membership -> invitations lock order.
 CREATE OR REPLACE FUNCTION public.review_membership_request(
   p_membership_id UUID,
   p_decision TEXT -- 'approve' | 'reject'
@@ -946,15 +1136,38 @@ SET search_path = ''
 AS $$
 DECLARE
   v_actor UUID := auth.uid();
+  v_company_id UUID;
   v_target public.company_memberships%ROWTYPE;
   v_actor_role TEXT;
   v_next_status TEXT;
 BEGIN
+  IF v_actor IS NULL THEN
+    RAISE EXCEPTION 'unauthenticated' USING ERRCODE = '42501';
+  END IF;
+
   IF p_decision NOT IN ('approve', 'reject') THEN
     RAISE EXCEPTION 'invalid_decision' USING ERRCODE = '22023';
   END IF;
 
-  SELECT * INTO v_target FROM public.company_memberships WHERE id = p_membership_id;
+  -- Step 1: unlocked company lookup to determine lock scope
+  SELECT company_id INTO v_company_id
+  FROM public.company_memberships
+  WHERE id = p_membership_id;
+
+  IF v_company_id IS NULL THEN
+    RAISE EXCEPTION 'membership_not_found' USING ERRCODE = 'P0002';
+  END IF;
+
+  -- Step 2: acquire company-scoped advisory lock BEFORE row locks
+  PERFORM private.acquire_company_lock(v_company_id);
+
+  -- Step 3: lock target membership row
+  SELECT * INTO v_target
+  FROM public.company_memberships
+  WHERE id = p_membership_id
+    AND company_id = v_company_id
+  FOR UPDATE;
+
   IF v_target.id IS NULL THEN
     RAISE EXCEPTION 'membership_not_found' USING ERRCODE = 'P0002';
   END IF;
@@ -964,11 +1177,11 @@ BEGIN
     RAISE EXCEPTION 'cannot_self_approve' USING ERRCODE = '42501';
   END IF;
 
-  IF NOT private.has_permission(v_target.company_id, 'team.manage') THEN
+  IF NOT private.has_permission_internal(v_target.company_id, 'team.manage', v_actor) THEN
     RAISE EXCEPTION 'forbidden_team_manage' USING ERRCODE = '42501';
   END IF;
 
-  v_actor_role := private.get_member_role(v_target.company_id, v_actor);
+  v_actor_role := private.get_member_role_internal(v_target.company_id, v_actor);
   IF v_target.role_key IN ('owner', 'admin') AND v_actor_role <> 'owner' THEN
     RAISE EXCEPTION 'only_owner_can_review_admin_or_owner' USING ERRCODE = '42501';
   END IF;
@@ -976,6 +1189,15 @@ BEGIN
   IF v_target.membership_status NOT IN ('pending', 'invited') THEN
     RAISE EXCEPTION 'membership_not_pending' USING ERRCODE = '22023';
   END IF;
+
+  -- Step 4: lock dependent invitations in deterministic id order
+  PERFORM 1
+  FROM public.employee_invitations
+  WHERE company_id = v_target.company_id
+    AND membership_id = v_target.id
+    AND status IN ('pending', 'requested')
+  ORDER BY id
+  FOR UPDATE;
 
   v_next_status := CASE WHEN p_decision = 'approve' THEN 'active' ELSE 'revoked' END;
 
@@ -1006,7 +1228,7 @@ BEGIN
 END;
 $$;
 
--- 6.10 Update member role (blocks self-escalation, blocks Admin touching Owner/Admin, protects last Owner)
+-- 6.10 Update member role (serialized via company lock + FOR UPDATE, protects last Owner)
 CREATE OR REPLACE FUNCTION public.update_member_role(
   p_membership_id UUID,
   p_new_role_key TEXT
@@ -1018,23 +1240,44 @@ SET search_path = ''
 AS $$
 DECLARE
   v_actor UUID := auth.uid();
+  v_company_id UUID;
   v_target public.company_memberships%ROWTYPE;
   v_actor_role TEXT;
 BEGIN
+  IF v_actor IS NULL THEN
+    RAISE EXCEPTION 'unauthenticated' USING ERRCODE = '42501';
+  END IF;
+
   IF p_new_role_key NOT IN ('owner', 'admin', 'manager', 'employee') THEN
     RAISE EXCEPTION 'invalid_role_key' USING ERRCODE = '22023';
   END IF;
 
-  SELECT * INTO v_target FROM public.company_memberships WHERE id = p_membership_id;
+  SELECT company_id INTO v_company_id
+  FROM public.company_memberships
+  WHERE id = p_membership_id;
+
+  IF v_company_id IS NULL THEN
+    RAISE EXCEPTION 'membership_not_found' USING ERRCODE = 'P0002';
+  END IF;
+
+  -- Lock order: (1) company advisory lock -> (2) target membership row lock
+  PERFORM private.acquire_company_lock(v_company_id);
+
+  SELECT * INTO v_target
+  FROM public.company_memberships
+  WHERE id = p_membership_id
+    AND company_id = v_company_id
+  FOR UPDATE;
+
   IF v_target.id IS NULL THEN
     RAISE EXCEPTION 'membership_not_found' USING ERRCODE = 'P0002';
   END IF;
 
-  IF NOT private.has_permission(v_target.company_id, 'team.roles.manage') THEN
+  IF NOT private.has_permission_internal(v_target.company_id, 'team.roles.manage', v_actor) THEN
     RAISE EXCEPTION 'forbidden_roles_manage' USING ERRCODE = '42501';
   END IF;
 
-  v_actor_role := private.get_member_role(v_target.company_id, v_actor);
+  v_actor_role := private.get_member_role_internal(v_target.company_id, v_actor);
 
   -- Cannot modify own role
   IF v_target.user_id = v_actor THEN
@@ -1063,7 +1306,7 @@ BEGIN
 END;
 $$;
 
--- 6.11 Update permission overrides (Owner only)
+-- 6.11 Update permission overrides (Owner only, validated keys/types, locked)
 CREATE OR REPLACE FUNCTION public.update_member_permissions(
   p_membership_id UUID,
   p_overrides JSONB
@@ -1074,18 +1317,57 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 DECLARE
+  v_actor UUID := auth.uid();
+  v_company_id UUID;
   v_target public.company_memberships%ROWTYPE;
+  v_clean_overrides JSONB := coalesce(p_overrides, '{}'::jsonb);
 BEGIN
-  IF jsonb_typeof(coalesce(p_overrides, '{}'::jsonb)) <> 'object' THEN
+  IF v_actor IS NULL THEN
+    RAISE EXCEPTION 'unauthenticated' USING ERRCODE = '42501';
+  END IF;
+
+  IF jsonb_typeof(v_clean_overrides) <> 'object' THEN
     RAISE EXCEPTION 'invalid_overrides_json' USING ERRCODE = '22023';
   END IF;
 
-  SELECT * INTO v_target FROM public.company_memberships WHERE id = p_membership_id;
+  IF EXISTS (
+    SELECT 1
+    FROM jsonb_each(v_clean_overrides) kv
+    WHERE jsonb_typeof(kv.value) <> 'boolean'
+  ) THEN
+    RAISE EXCEPTION 'invalid_overrides_json' USING ERRCODE = '22023';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+    FROM jsonb_each(v_clean_overrides) kv
+    WHERE kv.key IN ('company.billing.manage', 'team.permissions.manage')
+      AND kv.value = 'true'::jsonb
+  ) THEN
+    RAISE EXCEPTION 'only_owner_can_hold_owner_only_permissions' USING ERRCODE = '42501';
+  END IF;
+
+  SELECT company_id INTO v_company_id
+  FROM public.company_memberships
+  WHERE id = p_membership_id;
+
+  IF v_company_id IS NULL THEN
+    RAISE EXCEPTION 'membership_not_found' USING ERRCODE = 'P0002';
+  END IF;
+
+  PERFORM private.acquire_company_lock(v_company_id);
+
+  SELECT * INTO v_target
+  FROM public.company_memberships
+  WHERE id = p_membership_id
+    AND company_id = v_company_id
+  FOR UPDATE;
+
   IF v_target.id IS NULL THEN
     RAISE EXCEPTION 'membership_not_found' USING ERRCODE = 'P0002';
   END IF;
 
-  IF NOT private.has_permission(v_target.company_id, 'team.permissions.manage') THEN
+  IF NOT private.has_permission_internal(v_target.company_id, 'team.permissions.manage', v_actor) THEN
     RAISE EXCEPTION 'forbidden_permissions_manage' USING ERRCODE = '42501';
   END IF;
 
@@ -1094,7 +1376,7 @@ BEGIN
   END IF;
 
   UPDATE public.company_memberships
-  SET permission_overrides = coalesce(p_overrides, '{}'::jsonb)
+  SET permission_overrides = v_clean_overrides
   WHERE id = v_target.id;
 
   PERFORM private.write_audit_log(
@@ -1103,12 +1385,12 @@ BEGIN
     'company_membership',
     v_target.id::text,
     jsonb_build_object('permission_overrides', v_target.permission_overrides),
-    jsonb_build_object('permission_overrides', p_overrides)
+    jsonb_build_object('permission_overrides', v_clean_overrides)
   );
 END;
 $$;
 
--- 6.12 Suspend / reactivate / revoke a membership
+-- 6.12 Suspend / reactivate / revoke a membership (serialized via company lock + FOR UPDATE)
 CREATE OR REPLACE FUNCTION public.set_membership_status(
   p_membership_id UUID,
   p_status TEXT -- 'active' | 'suspended' | 'revoked'
@@ -1120,19 +1402,40 @@ SET search_path = ''
 AS $$
 DECLARE
   v_actor UUID := auth.uid();
+  v_company_id UUID;
   v_target public.company_memberships%ROWTYPE;
   v_actor_role TEXT;
 BEGIN
+  IF v_actor IS NULL THEN
+    RAISE EXCEPTION 'unauthenticated' USING ERRCODE = '42501';
+  END IF;
+
   IF p_status NOT IN ('active', 'suspended', 'revoked') THEN
     RAISE EXCEPTION 'invalid_membership_status' USING ERRCODE = '22023';
   END IF;
 
-  SELECT * INTO v_target FROM public.company_memberships WHERE id = p_membership_id;
+  SELECT company_id INTO v_company_id
+  FROM public.company_memberships
+  WHERE id = p_membership_id;
+
+  IF v_company_id IS NULL THEN
+    RAISE EXCEPTION 'membership_not_found' USING ERRCODE = 'P0002';
+  END IF;
+
+  -- Lock order: (1) company advisory lock -> (2) target membership row lock
+  PERFORM private.acquire_company_lock(v_company_id);
+
+  SELECT * INTO v_target
+  FROM public.company_memberships
+  WHERE id = p_membership_id
+    AND company_id = v_company_id
+  FOR UPDATE;
+
   IF v_target.id IS NULL THEN
     RAISE EXCEPTION 'membership_not_found' USING ERRCODE = 'P0002';
   END IF;
 
-  IF NOT private.has_permission(v_target.company_id, 'team.manage') THEN
+  IF NOT private.has_permission_internal(v_target.company_id, 'team.manage', v_actor) THEN
     RAISE EXCEPTION 'forbidden_team_manage' USING ERRCODE = '42501';
   END IF;
 
@@ -1140,7 +1443,7 @@ BEGIN
     RAISE EXCEPTION 'cannot_self_activate' USING ERRCODE = '42501';
   END IF;
 
-  v_actor_role := private.get_member_role(v_target.company_id, v_actor);
+  v_actor_role := private.get_member_role_internal(v_target.company_id, v_actor);
   IF v_target.role_key IN ('owner', 'admin') AND v_actor_role <> 'owner' THEN
     RAISE EXCEPTION 'only_owner_can_change_admin_or_owner_status' USING ERRCODE = '42501';
   END IF;
@@ -1162,7 +1465,7 @@ BEGIN
 END;
 $$;
 
--- 6.13 Update salary/hourly cost strictly through isolated table
+-- 6.13 Update salary/hourly cost strictly through isolated table (locked)
 CREATE OR REPLACE FUNCTION public.upsert_member_compensation(
   p_membership_id UUID,
   p_hourly_cost NUMERIC
@@ -1173,22 +1476,43 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 DECLARE
+  v_actor UUID := auth.uid();
+  v_company_id UUID;
   v_target public.company_memberships%ROWTYPE;
 BEGIN
-  SELECT * INTO v_target FROM public.company_memberships WHERE id = p_membership_id;
+  IF v_actor IS NULL THEN
+    RAISE EXCEPTION 'unauthenticated' USING ERRCODE = '42501';
+  END IF;
+
+  SELECT company_id INTO v_company_id
+  FROM public.company_memberships
+  WHERE id = p_membership_id;
+
+  IF v_company_id IS NULL THEN
+    RAISE EXCEPTION 'membership_not_found' USING ERRCODE = 'P0002';
+  END IF;
+
+  PERFORM private.acquire_company_lock(v_company_id);
+
+  SELECT * INTO v_target
+  FROM public.company_memberships
+  WHERE id = p_membership_id
+    AND company_id = v_company_id
+  FOR UPDATE;
+
   IF v_target.id IS NULL THEN
     RAISE EXCEPTION 'membership_not_found' USING ERRCODE = 'P0002';
   END IF;
 
-  IF NOT private.has_permission(v_target.company_id, 'team.compensation.manage') THEN
+  IF NOT private.has_permission_internal(v_target.company_id, 'team.compensation.manage', v_actor) THEN
     RAISE EXCEPTION 'forbidden_compensation_manage' USING ERRCODE = '42501';
   END IF;
 
   INSERT INTO public.member_compensation (membership_id, company_id, hourly_cost, updated_by)
-  VALUES (v_target.id, v_target.company_id, GREATEST(0, p_hourly_cost), auth.uid())
+  VALUES (v_target.id, v_target.company_id, GREATEST(0, p_hourly_cost), v_actor)
   ON CONFLICT (membership_id) DO UPDATE SET
     hourly_cost = EXCLUDED.hourly_cost,
-    updated_by  = auth.uid(),
+    updated_by  = v_actor,
     updated_at  = now();
 
   PERFORM private.write_audit_log(
