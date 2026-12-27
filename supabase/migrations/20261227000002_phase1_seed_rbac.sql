@@ -1,7 +1,8 @@
 -- =============================================================================
--- FORGE — Phase 1: RBAC Seed Catalog (Roles, Permissions & Role Mapping)
+-- FORGE — Phase 1: RBAC Seed Catalog (NON-DESTRUCTIVE, Idempotent)
 -- Version: 20261227000002
--- Idempotent seed: safe to re-run without duplicating rows.
+-- IMPORTANT: Does NOT wipe public.role_permissions globally so future phases
+--            and custom role assignments are preserved.
 -- =============================================================================
 
 BEGIN;
@@ -9,8 +10,8 @@ BEGIN;
 INSERT INTO public.roles (key, label, description, hierarchy_rank)
 VALUES
   ('owner',    'Propietario',   'Control total de la empresa, usuarios, permisos, finanzas y suscripción.', 100),
-  ('admin',    'Administrador', 'Gestión operativa y administrativa. No puede alterar ni destituir al propietario.', 80),
-  ('manager',  'Encargado',     'Gestión operativa de obras asignadas, tareas, incidencias y fichajes de su equipo. Sin acceso financiero.', 50),
+  ('admin',    'Administrador', 'Gestión operativa y administrativa. No puede alterar ni destituir al Owner ni a otros Admin.', 80),
+  ('manager',  'Encargado',     'Gestión operativa de obras y trabajadores asignados. Sin acceso financiero, fiscal ni bancario.', 50),
   ('employee', 'Trabajador',    'Acceso exclusivo a FORGE Worker: obras asignadas, tareas propias, fichajes, partes y fotos.', 10)
 ON CONFLICT (key) DO UPDATE SET
   label          = EXCLUDED.label,
@@ -20,14 +21,18 @@ ON CONFLICT (key) DO UPDATE SET
 INSERT INTO public.permissions (key, module, description)
 VALUES
   -- Company & SaaS
-  ('company.settings.read',    'settings',  'Ver configuración básica de la empresa'),
+  ('company.fiscal.read',      'settings',  'Ver datos fiscales, legales y prefijos de la empresa'),
+  ('company.settings.read',    'settings',  'Ver configuración administrativa de la empresa'),
   ('company.settings.manage',  'settings',  'Editar datos fiscales y prefijos de la empresa'),
-  ('company.billing.manage',   'billing',   'Gestionar plan y suscripción'),
+  ('company.billing.read',     'billing',   'Consultar plan, suscripción y estado de facturación SaaS'),
+  ('company.billing.manage',   'billing',   'Gestionar plan y suscripción SaaS'),
   ('company.banking.read',     'finance',   'Ver IBAN y datos bancarios de la empresa'),
+  ('company.banking.manage',   'finance',   'Editar IBAN y datos bancarios de la empresa'),
   -- Team, Roles & Invitations
-  ('team.read',                'team',      'Ver miembros operativos de la empresa'),
+  ('team.read_all',            'team',      'Ver todas las membresías de la empresa'),
+  ('team.read_assigned',       'team',      'Ver únicamente trabajadores asignados al encargado'),
   ('team.manage',              'team',      'Crear fichas, aprobar/suspender miembros (salvo Owner/Admin)'),
-  ('team.roles.manage',        'team',      'Cambiar roles (Owner puede todo; Admin nunca toca Owner/Admin)'),
+  ('team.roles.manage',        'team',      'Cambiar roles (Owner todo; Admin nunca toca Owner/Admin)'),
   ('team.permissions.manage',  'team',      'Modificar permission_overrides de miembros'),
   ('team.compensation.read',   'finance',   'Consultar costes salariales / coste hora'),
   ('team.compensation.manage', 'finance',   'Editar costes salariales / coste hora'),
@@ -43,7 +48,7 @@ VALUES
   ('finance.read',             'finance',   'Ver gastos, márgenes, beneficios y reportes financieros'),
   ('finance.write',            'finance',   'Registrar y editar gastos'),
   -- Materials, Suppliers, Purchases
-  ('materials.read',           'materials', 'Ver catálogo de materiales y stock'),
+  ('materials.read',           'materials', 'Ver catálogo operativo de materiales y stock'),
   ('materials.write',          'materials', 'Gestionar catálogo y movimientos de stock'),
   ('materials.cost.read',      'finance',   'Ver precios de coste y márgenes de materiales'),
   ('suppliers.read',           'purchases', 'Ver proveedores'),
@@ -70,7 +75,7 @@ VALUES
   ('time_entries.self',        'worker',    'Fichar entrada, pausa y salida propia'),
   ('time_entries.read_team',   'team',      'Ver fichajes del equipo de sus obras'),
   ('time_entries.approve',     'team',      'Aprobar o rechazar fichajes'),
-  -- AI & Worker access flags
+  -- AI & App access flags
   ('ai.use',                   'ai',        'Usar FORGE AI'),
   ('app.business.access',      'app',       'Acceder a la interfaz FORGE Business'),
   ('app.worker.access',        'app',       'Acceder a la interfaz FORGE Worker')
@@ -78,26 +83,56 @@ ON CONFLICT (key) DO UPDATE SET
   module      = EXCLUDED.module,
   description = EXCLUDED.description;
 
--- Clear and repopulate role_permissions deterministically for Phase 1
-DELETE FROM public.role_permissions;
+-- Clean ONLY legacy Phase 1 keys that were narrowed (never wipe unrelated role_permissions!)
+DELETE FROM public.role_permissions
+WHERE role_key = 'manager'
+  AND permission_key IN ('team.read', 'company.settings.read', 'projects.write');
 
--- OWNER: all permissions
+DELETE FROM public.role_permissions
+WHERE role_key = 'admin'
+  AND permission_key IN (
+    'company.billing.manage',
+    'company.billing.read',
+    'company.banking.manage',
+    'team.permissions.manage'
+  );
+
+DELETE FROM public.role_permissions
+WHERE role_key = 'employee'
+  AND permission_key NOT IN (
+    'projects.read_assigned',
+    'tasks.write_assigned',
+    'incidents.write',
+    'photos.write',
+    'work_logs.write',
+    'documents.read_worker',
+    'schedule.read_assigned',
+    'time_entries.self',
+    'app.worker.access'
+  );
+
+-- OWNER: all Phase 1 permissions (additive)
 INSERT INTO public.role_permissions (role_key, permission_key)
-SELECT 'owner', p.key FROM public.permissions p;
+SELECT 'owner', p.key FROM public.permissions p
+ON CONFLICT (role_key, permission_key) DO NOTHING;
 
--- ADMIN: broad company management, WITHOUT billing ownership or owner role management
+-- ADMIN: operational + financial management, WITHOUT SaaS billing, IBAN write, or owner permission overrides
 INSERT INTO public.role_permissions (role_key, permission_key)
 SELECT 'admin', p.key
 FROM public.permissions p
-WHERE p.key NOT IN ('company.billing.manage', 'team.permissions.manage');
+WHERE p.key NOT IN (
+  'company.billing.manage',
+  'company.billing.read',
+  'company.banking.manage',
+  'team.permissions.manage'
+)
+ON CONFLICT (role_key, permission_key) DO NOTHING;
 
--- MANAGER: operational project/team management, ZERO financial / billing / banking / invoice / quote / cost permissions
+-- MANAGER: strictly operational & scoped to assigned workers/projects — ZERO fiscal, banking, billing, or financial permissions
 INSERT INTO public.role_permissions (role_key, permission_key)
 VALUES
-  ('manager', 'company.settings.read'),
-  ('manager', 'team.read'),
+  ('manager', 'team.read_assigned'),
   ('manager', 'projects.read_assigned'),
-  ('manager', 'projects.write'),
   ('manager', 'tasks.write_all'),
   ('manager', 'tasks.write_assigned'),
   ('manager', 'incidents.write'),
@@ -112,9 +147,10 @@ VALUES
   ('manager', 'time_entries.read_team'),
   ('manager', 'time_entries.approve'),
   ('manager', 'app.business.access'),
-  ('manager', 'app.worker.access');
+  ('manager', 'app.worker.access')
+ON CONFLICT (role_key, permission_key) DO NOTHING;
 
--- EMPLOYEE: strictly FORGE Worker operational permissions, ZERO financial or Business access
+-- EMPLOYEE: strictly FORGE Worker only — ZERO Business, fiscal, banking, billing, or financial permissions
 INSERT INTO public.role_permissions (role_key, permission_key)
 VALUES
   ('employee', 'projects.read_assigned'),
@@ -125,6 +161,7 @@ VALUES
   ('employee', 'documents.read_worker'),
   ('employee', 'schedule.read_assigned'),
   ('employee', 'time_entries.self'),
-  ('employee', 'app.worker.access');
+  ('employee', 'app.worker.access')
+ON CONFLICT (role_key, permission_key) DO NOTHING;
 
 COMMIT;

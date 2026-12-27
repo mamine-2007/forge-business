@@ -2,12 +2,18 @@ import type {
   CreateCompanyInput,
   SaasCompany,
   SaasCompanyBankingInfo,
+  SaasCompanyBillingInfo,
+  SaasJoinCodeStatus,
   ServiceResult,
   SubscriptionStatus,
 } from '../types/saas';
 import { isSchemaMissingError, translateSaasError } from './permissions';
 import { supabase } from './supabase';
 
+/**
+ * Matches the explicit GRANT SELECT column list on public.companies (Owner/Admin only).
+ * NEVER requests worker_join_code_*, iban, billing_customer_id, plan_code, subscription_status, or trial_ends_at.
+ */
 const SAFE_COMPANY_COLUMNS = [
   'id',
   'name',
@@ -26,16 +32,47 @@ const SAFE_COMPANY_COLUMNS = [
   'currency',
   'timezone',
   'logo_path',
-  'worker_join_code_enabled',
-  'worker_join_code_expires_at',
-  'worker_join_code_rotated_at',
-  'subscription_status',
-  'plan_code',
-  'trial_ends_at',
   'is_active',
   'created_at',
   'updated_at',
 ].join(', ');
+
+const OPERATIONAL_COMPANY_COLUMNS = [
+  'company_id',
+  'name',
+  'branch_label',
+  'city',
+  'timezone',
+  'logo_path',
+  'is_active',
+  'updated_at',
+].join(', ');
+
+function mapOperationalCompany(row: Record<string, unknown>): SaasCompany {
+  return {
+    id: String(row.company_id ?? ''),
+    name: String(row.name ?? ''),
+    legalName: '',
+    taxId: '',
+    address: '',
+    city: String(row.city ?? ''),
+    phone: '',
+    email: '',
+    defaultVat: 21,
+    estimatePrefix: '',
+    invoicePrefix: '',
+    projectPrefix: '',
+    purchasePrefix: '',
+    branchLabel: String(row.branch_label ?? ''),
+    currency: 'EUR',
+    timezone: String(row.timezone ?? 'Europe/Madrid'),
+    logoPath: row.logo_path ? String(row.logo_path) : null,
+    fiscalDataLoaded: false,
+    isActive: Boolean(row.is_active ?? true),
+    createdAt: '',
+    updatedAt: String(row.updated_at ?? ''),
+  };
+}
 
 function mapCompany(row: Record<string, unknown>): SaasCompany {
   return {
@@ -56,16 +93,7 @@ function mapCompany(row: Record<string, unknown>): SaasCompany {
     currency: String(row.currency ?? 'EUR'),
     timezone: String(row.timezone ?? 'Europe/Madrid'),
     logoPath: row.logo_path ? String(row.logo_path) : null,
-    workerJoinCodeEnabled: Boolean(row.worker_join_code_enabled),
-    workerJoinCodeExpiresAt: row.worker_join_code_expires_at
-      ? String(row.worker_join_code_expires_at)
-      : null,
-    workerJoinCodeRotatedAt: row.worker_join_code_rotated_at
-      ? String(row.worker_join_code_rotated_at)
-      : null,
-    subscriptionStatus: (String(row.subscription_status ?? 'trialing') as SubscriptionStatus),
-    planCode: String(row.plan_code ?? 'starter'),
-    trialEndsAt: row.trial_ends_at ? String(row.trial_ends_at) : null,
+    fiscalDataLoaded: true,
     isActive: Boolean(row.is_active ?? true),
     createdAt: String(row.created_at ?? ''),
     updatedAt: String(row.updated_at ?? ''),
@@ -74,20 +102,50 @@ function mapCompany(row: Record<string, unknown>): SaasCompany {
 
 export async function fetchMyCompanies(): Promise<ServiceResult<SaasCompany[]>> {
   if (!supabase) return { ok: false, error: 'Supabase no está configurado.' };
-  const { data, error } = await supabase
-    .from('companies')
-    .select(SAFE_COMPANY_COLUMNS)
-    .order('created_at', { ascending: true });
 
-  if (error) {
+  const [opRes, fiscalRes] = await Promise.all([
+    supabase
+      .from('company_operational_profiles')
+      .select(OPERATIONAL_COMPANY_COLUMNS)
+      .order('name', { ascending: true }),
+    supabase
+      .from('companies')
+      .select(SAFE_COMPANY_COLUMNS)
+      .order('created_at', { ascending: true }),
+  ]);
+
+  if (opRes.error) {
     return {
       ok: false,
-      schemaMissing: isSchemaMissingError(error),
-      error: translateSaasError(error),
+      schemaMissing: isSchemaMissingError(opRes.error),
+      error: translateSaasError(opRes.error),
     };
   }
-  const rows = (data ?? []) as unknown as Record<string, unknown>[];
-  return { ok: true, data: rows.map(mapCompany) };
+
+  // Employees & Managers receive 0 rows (or 42501) from public.companies via RLS.
+  if (fiscalRes.error && isSchemaMissingError(fiscalRes.error)) {
+    return {
+      ok: false,
+      schemaMissing: true,
+      error: translateSaasError(fiscalRes.error),
+    };
+  }
+
+  const fiscalMap = new Map<string, SaasCompany>();
+  if (!fiscalRes.error && Array.isArray(fiscalRes.data)) {
+    for (const raw of fiscalRes.data as unknown as Record<string, unknown>[]) {
+      const mapped = mapCompany(raw);
+      fiscalMap.set(mapped.id, mapped);
+    }
+  }
+
+  const opRows = (opRes.data ?? []) as unknown as Record<string, unknown>[];
+  const merged = opRows.map((row) => {
+    const id = String(row.company_id ?? '');
+    return fiscalMap.get(id) ?? mapOperationalCompany(row);
+  });
+
+  return { ok: true, data: merged };
 }
 
 export async function createCompanyWithOwner(
@@ -150,8 +208,56 @@ export async function fetchCompanyBankingInfo(
     ok: true,
     data: {
       iban: String(res.iban ?? ''),
+    },
+  };
+}
+
+export async function fetchCompanyBillingInfo(
+  companyId: string
+): Promise<ServiceResult<SaasCompanyBillingInfo>> {
+  if (!supabase) return { ok: false, error: 'Supabase no está configurado.' };
+  const { data, error } = await supabase.rpc('get_company_billing_info', {
+    p_company_id: companyId,
+  });
+  if (error) {
+    return {
+      ok: false,
+      schemaMissing: isSchemaMissingError(error),
+      error: translateSaasError(error),
+    };
+  }
+  const res = (data ?? {}) as Record<string, unknown>;
+  return {
+    ok: true,
+    data: {
       planCode: String(res.plan_code ?? 'starter'),
       subscriptionStatus: String(res.subscription_status ?? 'trialing') as SubscriptionStatus,
+      trialEndsAt: res.trial_ends_at ? String(res.trial_ends_at) : null,
+    },
+  };
+}
+
+export async function fetchJoinCodeStatus(
+  companyId: string
+): Promise<ServiceResult<SaasJoinCodeStatus>> {
+  if (!supabase) return { ok: false, error: 'Supabase no está configurado.' };
+  const { data, error } = await supabase.rpc('get_join_code_status', {
+    p_company_id: companyId,
+  });
+  if (error) {
+    return {
+      ok: false,
+      schemaMissing: isSchemaMissingError(error),
+      error: translateSaasError(error),
+    };
+  }
+  const res = (data ?? {}) as Record<string, unknown>;
+  return {
+    ok: true,
+    data: {
+      enabled: Boolean(res.enabled),
+      expiresAt: res.expires_at ? String(res.expires_at) : null,
+      rotatedAt: res.rotated_at ? String(res.rotated_at) : null,
     },
   };
 }

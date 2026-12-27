@@ -5,7 +5,9 @@ import {
   canActorManageTargetRole,
   DEFAULT_ROLE_PERMISSIONS,
   FINANCIAL_PERMISSION_KEYS,
+  isPermissionForbiddenForRole,
   isSchemaMissingError,
+  OWNER_ONLY_PERMISSION_KEYS,
   translateSaasError,
 } from './permissions';
 import { isValidJoinCodeFormat, normalizeJoinCode } from './invitations';
@@ -29,9 +31,36 @@ test('manager and employee default permission matrices contain zero financial pe
   assert.equal(canAccessFinancials(DEFAULT_ROLE_PERMISSIONS.admin), true);
 });
 
-test('employee only receives FORGE Worker access and never FORGE Business access', () => {
+test('manager is strictly scoped and lacks global team/company fiscal access', () => {
+  assert.equal(DEFAULT_ROLE_PERMISSIONS.manager.includes('team.read_assigned'), true);
+  assert.equal(DEFAULT_ROLE_PERMISSIONS.manager.includes('team.read_all'), false);
+  assert.equal(DEFAULT_ROLE_PERMISSIONS.manager.includes('company.settings.read'), false);
+  assert.equal(DEFAULT_ROLE_PERMISSIONS.manager.includes('company.fiscal.read'), false);
+  assert.equal(DEFAULT_ROLE_PERMISSIONS.manager.includes('projects.write'), false);
+});
+
+test('admin lacks Owner-only billing, IBAN write, and permission override controls', () => {
+  for (const perm of OWNER_ONLY_PERMISSION_KEYS) {
+    assert.equal(
+      DEFAULT_ROLE_PERMISSIONS.admin.includes(perm),
+      false,
+      `Admin must NOT have Owner-only permission: ${perm}`
+    );
+    assert.equal(isPermissionForbiddenForRole('admin', perm), true);
+    assert.equal(isPermissionForbiddenForRole('owner', perm), false);
+  }
+});
+
+test('employee only receives FORGE Worker access and hard ceiling blocks Business/financial overrides', () => {
   assert.equal(DEFAULT_ROLE_PERMISSIONS.employee.includes('app.worker.access'), true);
   assert.equal(DEFAULT_ROLE_PERMISSIONS.employee.includes('app.business.access'), false);
+  assert.equal(isPermissionForbiddenForRole('employee', 'app.worker.access'), false);
+  assert.equal(isPermissionForbiddenForRole('employee', 'app.business.access'), true);
+  assert.equal(isPermissionForbiddenForRole('employee', 'invoices.read'), true);
+  assert.equal(isPermissionForbiddenForRole('employee', 'company.fiscal.read'), true);
+  assert.equal(isPermissionForbiddenForRole('manager', 'team.read_all'), true);
+  assert.equal(isPermissionForbiddenForRole('manager', 'company.banking.read'), true);
+  assert.equal(isPermissionForbiddenForRole('manager', 'finance.read'), true);
 });
 
 test('admin cannot alter owner or another admin or promote anyone to owner/admin', () => {
@@ -45,10 +74,15 @@ test('admin cannot alter owner or another admin or promote anyone to owner/admin
   assert.equal(canActorManageTargetRole('employee', 'employee', 'owner'), false);
 });
 
-test('join code normalization and format validation', () => {
-  assert.equal(normalizeJoinCode(' frg-a1b2-c3d4 '), 'FRG-A1B2-C3D4');
-  assert.equal(isValidJoinCodeFormat('frg-a1b2-c3d4'), true);
-  assert.equal(isValidJoinCodeFormat('FRG-1234-ABCD'), true);
+test('join code normalization and 128-bit format validation', () => {
+  const valid = 'FRG-01234567-89ABCDEF-FEDCBA98-76543210';
+  assert.equal(normalizeJoinCode(' frg-01234567-89abcdef-fedcba98-76543210 '), valid);
+  assert.equal(isValidJoinCodeFormat(valid.toLowerCase()), true);
+  assert.equal(isValidJoinCodeFormat(valid), true);
+  // Legacy weak 32-bit format must be rejected
+  assert.equal(isValidJoinCodeFormat('FRG-A1B2-C3D4'), false);
+  // Non-hex characters must be rejected
+  assert.equal(isValidJoinCodeFormat('FRG-ZZZZZZZZ-89ABCDEF-FEDCBA98-76543210'), false);
   assert.equal(isValidJoinCodeFormat('INVALID-CODE'), false);
   assert.equal(isValidJoinCodeFormat(''), false);
 });
@@ -59,5 +93,15 @@ test('translateSaasError detects missing schema and maps PostgreSQL security exc
   assert.match(translateSaasError({ message: 'cannot_remove_last_owner' }), /último propietario/i);
   assert.match(translateSaasError({ message: 'cannot_self_approve' }), /propia solicitud/i);
   assert.match(translateSaasError({ message: 'cannot_modify_own_role' }), /propio rol/i);
+  assert.match(translateSaasError({ message: 'cannot_modify_own_membership_status' }), /propia membresía/i);
+  assert.match(translateSaasError({ message: 'forbidden_override_for_role' }), /prohibido/i);
+  assert.match(translateSaasError({ message: 'invitation_membership_company_mismatch' }), /empresa/i);
+  assert.match(translateSaasError({ message: 'invitation_role_mismatch' }), /rol/i);
+  assert.match(translateSaasError({ message: 'invitation_email_mismatch' }), /correo/i);
+  assert.match(translateSaasError({ message: 'invitation_email_already_member' }), /membresía/i);
+  assert.match(translateSaasError({ message: 'only_owner_can_review_join_code_request' }), /propietario/i);
+  assert.match(translateSaasError({ message: 'email_not_verified' }), /confirmar/i);
+  assert.match(translateSaasError({ message: 'invitation_expired' }), /caducado/i);
   assert.match(translateSaasError({ message: 'invalid_or_expired_join_code' }), /código/i);
+  assert.match(translateSaasError({ message: 'rate_limited' }), /intentos/i);
 });

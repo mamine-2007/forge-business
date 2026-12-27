@@ -17,6 +17,9 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   'membership.revoked': 'Membresía revocada',
   'membership.reactivated': 'Usuario reactivado',
   'invitation.created': 'Invitación emitida',
+  'invitation.revoked': 'Invitación revocada',
+  'supervision.assigned': 'Trabajador asignado a encargado',
+  'supervision.removed': 'Asignación de encargado retirada',
   'member_compensation.updated': 'Coste salarial actualizado',
 };
 

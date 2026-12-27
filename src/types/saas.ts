@@ -27,6 +27,17 @@ export interface SaasProfile {
   updatedAt: string;
 }
 
+export interface SaasCompanyOperationalProfile {
+  companyId: string;
+  name: string;
+  branchLabel: string;
+  city: string;
+  timezone: string;
+  logoPath: string | null;
+  isActive: boolean;
+  updatedAt: string;
+}
+
 export interface SaasCompany {
   id: string;
   name: string;
@@ -45,12 +56,8 @@ export interface SaasCompany {
   currency: string;
   timezone: string;
   logoPath: string | null;
-  workerJoinCodeEnabled: boolean;
-  workerJoinCodeExpiresAt: string | null;
-  workerJoinCodeRotatedAt: string | null;
-  subscriptionStatus: SubscriptionStatus;
-  planCode: string;
-  trialEndsAt: string | null;
+  /** True only when fiscal/admin columns were returned by public.companies (Owner/Admin). */
+  fiscalDataLoaded: boolean;
   isActive: boolean;
   createdAt: string;
   updatedAt: string;
@@ -58,8 +65,18 @@ export interface SaasCompany {
 
 export interface SaasCompanyBankingInfo {
   iban: string;
+}
+
+export interface SaasCompanyBillingInfo {
   planCode: string;
   subscriptionStatus: SubscriptionStatus;
+  trialEndsAt: string | null;
+}
+
+export interface SaasJoinCodeStatus {
+  enabled: boolean;
+  expiresAt: string | null;
+  rotatedAt: string | null;
 }
 
 export interface SaasMembership {
@@ -82,7 +99,7 @@ export interface SaasMembership {
   approvedAt: string | null;
   createdAt: string;
   updatedAt: string;
-  company?: Pick<SaasCompany, 'id' | 'name' | 'branchLabel' | 'taxId' | 'subscriptionStatus' | 'planCode'>;
+  company?: Pick<SaasCompany, 'id' | 'name' | 'branchLabel'>;
 }
 
 export interface SaasMemberCompensation {

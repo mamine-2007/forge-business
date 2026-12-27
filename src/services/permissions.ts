@@ -21,6 +21,7 @@ export const ROLE_RANK: Record<SaasRoleKey, number> = {
  */
 export const FINANCIAL_PERMISSION_KEYS = new Set<string>([
   'company.banking.read',
+  'company.banking.manage',
   'team.compensation.read',
   'team.compensation.manage',
   'quotes.read',
@@ -34,17 +35,77 @@ export const FINANCIAL_PERMISSION_KEYS = new Set<string>([
 ]);
 
 export const OWNER_ONLY_PERMISSION_KEYS = new Set<string>([
+  'company.billing.read',
   'company.billing.manage',
+  'company.banking.manage',
   'team.permissions.manage',
 ]);
 
+/**
+ * Mirrors private.is_permission_forbidden_for_role in PostgreSQL.
+ * UI helper only — authoritative enforcement ALWAYS runs inside PostgreSQL.
+ */
+export const EMPLOYEE_ALLOWED_PERMISSIONS = new Set<string>([
+  'projects.read_assigned',
+  'tasks.write_assigned',
+  'incidents.write',
+  'photos.write',
+  'work_logs.write',
+  'documents.read_worker',
+  'schedule.read_assigned',
+  'time_entries.self',
+  'app.worker.access',
+]);
+
+export const MANAGER_FORBIDDEN_PERMISSIONS = new Set<string>([
+  'company.fiscal.read',
+  'company.settings.read',
+  'company.settings.manage',
+  'company.billing.read',
+  'company.billing.manage',
+  'company.banking.read',
+  'company.banking.manage',
+  'team.read_all',
+  'team.manage',
+  'team.roles.manage',
+  'team.permissions.manage',
+  'team.compensation.read',
+  'team.compensation.manage',
+  'invitations.manage',
+  'audit.read',
+  'quotes.read',
+  'quotes.write',
+  'invoices.read',
+  'invoices.write',
+  'finance.read',
+  'finance.write',
+  'materials.cost.read',
+  'projects.financials.read',
+  'suppliers.write',
+  'purchases.write',
+]);
+
+export function isPermissionForbiddenForRole(
+  roleKey: SaasRoleKey,
+  permissionKey: string
+): boolean {
+  if (roleKey === 'employee') return !EMPLOYEE_ALLOWED_PERMISSIONS.has(permissionKey);
+  if (roleKey === 'manager') return MANAGER_FORBIDDEN_PERMISSIONS.has(permissionKey);
+  if (roleKey === 'admin') return OWNER_ONLY_PERMISSION_KEYS.has(permissionKey);
+  return false;
+}
+
 export const DEFAULT_ROLE_PERMISSIONS: Record<SaasRoleKey, readonly string[]> = {
   owner: [
+    'company.fiscal.read',
     'company.settings.read',
     'company.settings.manage',
+    'company.billing.read',
     'company.billing.manage',
     'company.banking.read',
-    'team.read',
+    'company.banking.manage',
+    'team.read_all',
+    'team.read_assigned',
     'team.manage',
     'team.roles.manage',
     'team.permissions.manage',
@@ -90,10 +151,12 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SaasRoleKey, readonly string[]> = 
     'app.worker.access',
   ],
   admin: [
+    'company.fiscal.read',
     'company.settings.read',
     'company.settings.manage',
     'company.banking.read',
-    'team.read',
+    'team.read_all',
+    'team.read_assigned',
     'team.manage',
     'team.roles.manage',
     'team.compensation.read',
@@ -138,10 +201,8 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SaasRoleKey, readonly string[]> = 
     'app.worker.access',
   ],
   manager: [
-    'company.settings.read',
-    'team.read',
+    'team.read_assigned',
     'projects.read_assigned',
-    'projects.write',
     'tasks.write_all',
     'tasks.write_assigned',
     'incidents.write',
@@ -233,14 +294,62 @@ export function translateSaasError(err: { code?: string; message?: string } | nu
   if (msg.includes('cannot_modify_own_role')) {
     return 'No puedes cambiar tu propio rol.';
   }
+  if (msg.includes('cannot_modify_own_membership_status')) {
+    return 'No puedes suspender ni revocar tu propia membresía.';
+  }
   if (msg.includes('cannot_self_activate')) {
     return 'No puedes activar tu propia membresía.';
   }
+  if (msg.includes('forbidden_override_for_role')) {
+    return 'Ese permiso está prohibido por política de seguridad para este rol.';
+  }
+  if (msg.includes('invalid_supervision_roles')) {
+    return 'Solo se puede asignar un trabajador a un encargado.';
+  }
+  if (msg.includes('invitation_membership_company_mismatch')) {
+    return 'La ficha de miembro no pertenece a la empresa indicada.';
+  }
+  if (msg.includes('invitation_membership_not_invitable')) {
+    return 'La ficha seleccionada no está disponible para invitación.';
+  }
+  if (msg.includes('invitation_role_mismatch')) {
+    return 'El rol de la invitación no coincide con el rol de la ficha.';
+  }
+  if (msg.includes('invitation_email_mismatch')) {
+    return 'El correo de la invitación no coincide con el correo de la ficha.';
+  }
+  if (msg.includes('invalid_email_format')) {
+    return 'Introduce un correo electrónico válido.';
+  }
+  if (msg.includes('only_owner_can_review_join_code_request')) {
+    return 'Solo el propietario puede aprobar o rechazar solicitudes enviadas con código de empresa.';
+  }
+  if (msg.includes('invitation_email_already_member')) {
+    return 'Ya existe una membresía activa o pendiente con ese correo en la empresa.';
+  }
+  if (msg.includes('email_not_verified')) {
+    return 'Debes confirmar tu correo electrónico antes de aceptar la invitación.';
+  }
+  if (msg.includes('invitation_expired')) {
+    return 'La invitación ha caducado.';
+  }
+  if (msg.includes('pgcrypto_missing')) {
+    return 'La extensión pgcrypto no está instalada en PostgreSQL.';
+  }
   if (msg.includes('only_owner_can')) {
-    return 'Solo el propietario puede gestionar permisos o roles de administrador/propietario.';
+    return 'Solo el propietario puede gestionar permisos, facturación, cuenta bancaria o roles de administrador/propietario.';
   }
   if (msg.includes('invalid_or_expired_join_code')) {
     return 'El código de empresa no es válido, está revocado o ha caducado.';
+  }
+  if (msg.includes('rate_limited')) {
+    return 'Demasiados intentos fallidos. Espera antes de volver a intentarlo.';
+  }
+  if (msg.includes('forbidden_banking_manage')) {
+    return 'Solo el propietario puede modificar los datos bancarios de la empresa.';
+  }
+  if (msg.includes('forbidden_billing_info')) {
+    return 'Solo el propietario puede consultar el plan y la facturación SaaS.';
   }
   if (msg.includes('forbidden')) {
     return 'No tienes permisos suficientes en el servidor para realizar esta operación.';

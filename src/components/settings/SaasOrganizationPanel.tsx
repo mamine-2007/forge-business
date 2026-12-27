@@ -12,11 +12,17 @@ import {
 } from 'lucide-react';
 import type {
   SaasAuditLog,
+  SaasCompanyBillingInfo,
+  SaasJoinCodeStatus,
   SaasMembership,
   SaasRoleKey,
 } from '../../types/saas';
 import { useAuth } from '../../contexts/AuthContext';
-import { createCompanyWithOwner } from '../../services/companies';
+import {
+  createCompanyWithOwner,
+  fetchCompanyBillingInfo,
+  fetchJoinCodeStatus,
+} from '../../services/companies';
 import { updateMyProfile } from '../../services/profiles';
 import {
   createEmployeeDraft,
@@ -70,6 +76,8 @@ export function SaasOrganizationPanel() {
   // Active company members, join code rotation & audit logs
   const [members, setMembers] = useState<SaasMembership[]>([]);
   const [auditLogs, setAuditLogs] = useState<SaasAuditLog[]>([]);
+  const [billingInfo, setBillingInfo] = useState<SaasCompanyBillingInfo | null>(null);
+  const [joinCodeStatus, setJoinCodeStatus] = useState<SaasJoinCodeStatus | null>(null);
   const [generatedJoinCode, setGeneratedJoinCode] = useState<{
     code: string;
     expiresAt: string;
@@ -87,18 +95,30 @@ export function SaasOrganizationPanel() {
     if (!auth.activeCompany?.id || !auth.saasSchemaReady) {
       setMembers([]);
       setAuditLogs([]);
+      setBillingInfo(null);
+      setJoinCodeStatus(null);
       return;
     }
-    const [mRes, aRes] = await Promise.all([
-      auth.hasPermission('team.read')
+    const canReadTeam =
+      auth.hasPermission('team.read_all') || auth.hasPermission('team.read_assigned');
+    const [mRes, aRes, bRes, jRes] = await Promise.all([
+      canReadTeam
         ? fetchCompanyMemberships(auth.activeCompany.id)
         : Promise.resolve({ ok: true as const, data: [] as SaasMembership[] }),
       auth.hasPermission('audit.read')
         ? fetchCompanyAuditLogs(auth.activeCompany.id, 20)
         : Promise.resolve({ ok: true as const, data: [] as SaasAuditLog[] }),
+      auth.hasPermission('company.billing.read')
+        ? fetchCompanyBillingInfo(auth.activeCompany.id)
+        : Promise.resolve({ ok: false as const }),
+      auth.hasPermission('invitations.manage')
+        ? fetchJoinCodeStatus(auth.activeCompany.id)
+        : Promise.resolve({ ok: false as const }),
     ]);
     if (mRes.ok) setMembers(mRes.data ?? []);
     if (aRes.ok) setAuditLogs(aRes.data ?? []);
+    setBillingInfo(bRes.ok && 'data' in bRes ? bRes.data ?? null : null);
+    setJoinCodeStatus(jRes.ok && 'data' in jRes ? jRes.data ?? null : null);
   }, [auth.activeCompany?.id, auth.hasPermission, auth.saasSchemaReady]);
 
   useEffect(() => {
@@ -455,7 +475,7 @@ export function SaasOrganizationPanel() {
               {/* Pending worker join request form */}
               <form onSubmit={handleJoinByCode} className="pt-2 border-t border-[#EEF0F3] flex gap-2">
                 <input
-                  placeholder="Unirse con código (FRG-XXXX-XXXX)"
+                  placeholder="Código de empresa (FRG-XXXXXXXX-...)"
                   className={`${inputCls} font-mono text-xs`}
                   value={joinCodeInput}
                   onChange={(e) => setJoinCodeInput(e.target.value)}
@@ -482,10 +502,12 @@ export function SaasOrganizationPanel() {
                     {auth.effectivePermissions.length} permisos activos calculados en PostgreSQL
                   </span>
                 </div>
-                <p className="text-[11px] text-[#6B7280] leading-relaxed">
-                  Plan: <span className="font-mono">{auth.activeCompany.planCode}</span> · Estado:{' '}
-                  <span className="font-mono">{auth.activeCompany.subscriptionStatus}</span>
-                </p>
+                {billingInfo && (
+                  <p className="text-[11px] text-[#6B7280] leading-relaxed">
+                    Plan: <span className="font-mono">{billingInfo.planCode}</span> · Estado:{' '}
+                    <span className="font-mono">{billingInfo.subscriptionStatus}</span>
+                  </p>
+                )}
               </div>
 
               {auth.hasPermission('invitations.manage') && (
@@ -496,15 +518,15 @@ export function SaasOrganizationPanel() {
                       Código de vinculación de trabajadores
                     </h3>
                     <StatusText
-                      label={auth.activeCompany.workerJoinCodeEnabled ? 'Activo' : 'Desactivado'}
-                      tone={auth.activeCompany.workerJoinCodeEnabled ? 'positive' : 'neutral'}
+                      label={joinCodeStatus?.enabled ? 'Activo' : 'Desactivado'}
+                      tone={joinCodeStatus?.enabled ? 'positive' : 'neutral'}
                     />
                   </div>
                   <div className="flex flex-wrap gap-2">
                     <button type="button" disabled={busy} onClick={handleRotateCode} className={secondaryBtnCls}>
                       Generar / regenerar
                     </button>
-                    {auth.activeCompany.workerJoinCodeEnabled && (
+                    {joinCodeStatus?.enabled && (
                       <button
                         type="button"
                         disabled={busy}
@@ -517,8 +539,8 @@ export function SaasOrganizationPanel() {
                   </div>
                   {generatedJoinCode && (
                     <div className="bg-[#17191C] text-white rounded-lg px-3 py-2 text-xs flex items-center justify-between gap-2">
-                      <span className="font-mono tracking-wider">{generatedJoinCode.code}</span>
-                      <span className="text-[10px] text-[#9CA3AF]">
+                      <span className="font-mono tracking-wider break-all">{generatedJoinCode.code}</span>
+                      <span className="text-[10px] text-[#9CA3AF] shrink-0">
                         Solo se muestra una vez
                       </span>
                     </div>
@@ -529,7 +551,8 @@ export function SaasOrganizationPanel() {
           )}
 
           {/* Row 3: Members management */}
-          {auth.activeCompany && auth.hasPermission('team.read') && (
+          {auth.activeCompany &&
+            (auth.hasPermission('team.read_all') || auth.hasPermission('team.read_assigned')) && (
             <div className="space-y-3 pt-4 border-t border-[#EEF0F3]">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-xs font-semibold text-[#17191C]">
@@ -625,7 +648,9 @@ export function SaasOrganizationPanel() {
                             />
                           </td>
                           <td className="px-3 py-2 text-right space-x-2 whitespace-nowrap">
-                            {canManage && m.membershipStatus === 'pending' && (
+                            {canManage &&
+                              m.membershipStatus === 'pending' &&
+                              (!m.requestedViaCode || auth.activeRole === 'owner') && (
                               <>
                                 <button
                                   type="button"

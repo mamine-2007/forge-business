@@ -14,7 +14,7 @@ export function normalizeJoinCode(rawCode: string): string {
 
 export function isValidJoinCodeFormat(rawCode: string): boolean {
   const clean = normalizeJoinCode(rawCode);
-  return /^FRG-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(clean);
+  return /^FRG-[A-F0-9]{8}-[A-F0-9]{8}-[A-F0-9]{8}-[A-F0-9]{8}$/.test(clean);
 }
 
 function mapInvitation(row: Record<string, unknown>): SaasInvitation {
@@ -138,13 +138,72 @@ export async function createEmployeeInvitation(input: {
   };
 }
 
+export async function revokeEmployeeInvitation(
+  invitationId: string
+): Promise<ServiceResult<void>> {
+  if (!supabase) return { ok: false, error: 'Supabase no está configurado.' };
+  const { error } = await supabase.rpc('revoke_employee_invitation', {
+    p_invitation_id: invitationId,
+  });
+  if (error) {
+    return {
+      ok: false,
+      schemaMissing: isSchemaMissingError(error),
+      error: translateSaasError(error),
+    };
+  }
+  return { ok: true };
+}
+
+export async function acceptEmployeeInvitation(
+  rawToken: string
+): Promise<ServiceResult<{ companyId: string; companyName: string; membershipId: string; roleKey: string }>> {
+  if (!supabase) return { ok: false, error: 'Supabase no está configurado.' };
+  const clean = rawToken.trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(clean)) {
+    return { ok: false, error: 'El token de invitación no tiene un formato válido.' };
+  }
+  const { data, error } = await supabase.rpc('accept_employee_invitation', {
+    p_raw_token: clean,
+  });
+  if (error) {
+    return {
+      ok: false,
+      schemaMissing: isSchemaMissingError(error),
+      error: translateSaasError(error),
+    };
+  }
+  const res = (data ?? {}) as Record<string, unknown>;
+  if (res.ok === false) {
+    return {
+      ok: false,
+      error:
+        typeof res.message === 'string' && res.message.trim()
+          ? res.message
+          : translateSaasError({ message: String(res.status ?? 'invalid_or_expired') }),
+    };
+  }
+  return {
+    ok: true,
+    data: {
+      companyId: String(res.company_id ?? ''),
+      companyName: String(res.company_name ?? ''),
+      membershipId: String(res.membership_id ?? ''),
+      roleKey: String(res.role_key ?? 'employee'),
+    },
+  };
+}
+
 export async function submitJoinCodeRequest(
   rawCode: string
 ): Promise<ServiceResult<{ status: string; companyName: string; message: string }>> {
   if (!supabase) return { ok: false, error: 'Supabase no está configurado.' };
   const clean = normalizeJoinCode(rawCode);
   if (!isValidJoinCodeFormat(clean)) {
-    return { ok: false, error: 'El formato del código debe ser FRG-XXXX-XXXX.' };
+    return {
+      ok: false,
+      error: 'El formato del código debe ser FRG-XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX.',
+    };
   }
   const { data, error } = await supabase.rpc('submit_join_code_request', {
     p_raw_code: clean,
@@ -157,6 +216,15 @@ export async function submitJoinCodeRequest(
     };
   }
   const res = (data ?? {}) as Record<string, unknown>;
+  if (res.ok === false) {
+    return {
+      ok: false,
+      error:
+        typeof res.message === 'string' && res.message.trim()
+          ? res.message
+          : translateSaasError({ message: String(res.status ?? 'invalid_or_expired_join_code') }),
+    };
+  }
   return {
     ok: true,
     data: {
