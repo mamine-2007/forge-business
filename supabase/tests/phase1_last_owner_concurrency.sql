@@ -1,176 +1,307 @@
 -- =============================================================================
--- FORGE — Phase 1: Last-Owner Concurrency Verification Suite
--- Purpose: Validates that two INDEPENDENT PostgreSQL sessions executing
---          concurrent owner-removing mutations on the same company can NEVER
---          leave the company with zero active owners.
+-- FORGE — Phase 1: Last-Owner Concurrency Verification Suite (Turnkey)
+-- Zero manual UUID placeholders required. All scenarios resolve the disposable
+-- Staging fixture by email (conc.owner1@test.forge / conc.owner2@test.forge)
+-- and tax_id ('B99999999').
 --
 -- IMPORTANT:
 --   True race conditions CANNOT be proven inside a single SQL transaction.
---   Run these scenarios against a DISPOSABLE / STAGING PostgreSQL database
---   using TWO independent sessions (Session A and Session B), OR via the
---   `dblink` / `psql` harness documented below.
+--   Run Sections A–D ONLY against a DISPOSABLE / STAGING PostgreSQL database.
+--   Use Section C (bash + psql) for automated two-session execution.
 --
 -- Scenarios covered:
---   1. Two simultaneous owner demotions (UPDATE role_key = 'admin')
---   2. Simultaneous suspension and demotion (status = 'suspended' vs role_key = 'admin')
+--   1. Two simultaneous owner demotions (RPC + direct SQL trigger check)
+--   2. Simultaneous suspension and demotion (status='suspended' vs role='admin')
 --   3. Concurrent DELETE of both active owners
---   4. Simultaneous revocation and role change (status = 'revoked' vs role_key = 'manager')
+--   4. Simultaneous revocation and role change (status='revoked' vs role='manager')
+--   5. REPEATABLE READ conflict check (demotion + DELETE)
 --
 -- Expected outcome for EVERY scenario:
 --   - Exactly ONE transaction commits.
 --   - The OTHER transaction waits on private.acquire_company_lock(company_id)
---     and then fails with:
---       * ERRCODE 23514 (cannot_remove_last_owner) under READ COMMITTED, OR
---       * ERRCODE 40001 (serialization_failure) under REPEATABLE READ / SERIALIZABLE.
---   - Post-condition ALWAYS holds:
---       SELECT count(*) FROM public.company_memberships
---        WHERE company_id = '<company_id>'
---          AND role_key = 'owner'
---          AND membership_status = 'active'
---          AND user_id IS NOT NULL
---       >= 1
+--     and then fails closed with ERRCODE 23514, 40001, or 42501.
+--   - Active owners for the company ALWAYS remains >= 1.
 -- =============================================================================
 
 -- -----------------------------------------------------------------------------
--- SECTION A: Fixture setup (run once in staging before the 4 manual scenarios)
--- Replace <OWNER1_UID>, <OWNER2_UID>, <COMP_ID> with real staging UUIDs or
--- capture them from the NOTICE output below.
+-- SECTION A: One-shot fixture setup (idempotent, STAGING ONLY)
+-- Creates/resets company B99999999 with 2 active Owners.
 -- -----------------------------------------------------------------------------
 /*
+BEGIN;
+
+ALTER TABLE public.company_memberships DISABLE TRIGGER trg_prevent_last_owner_loss;
+DELETE FROM public.companies WHERE tax_id = 'B99999999';
+DELETE FROM auth.users WHERE email IN ('conc.owner1@test.forge', 'conc.owner2@test.forge');
+ALTER TABLE public.company_memberships ENABLE TRIGGER trg_prevent_last_owner_loss;
+
+INSERT INTO auth.users (
+  id, instance_id, aud, role, email, encrypted_password, email_confirmed_at,
+  raw_app_meta_data, raw_user_meta_data, created_at, updated_at
+) VALUES
+  (gen_random_uuid(), '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated',
+   'conc.owner1@test.forge', '', now(), '{}', '{"full_name":"Conc Owner 1"}', now(), now()),
+  (gen_random_uuid(), '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated',
+   'conc.owner2@test.forge', '', now(), '{}', '{"full_name":"Conc Owner 2"}', now(), now());
+
 DO $$
 DECLARE
-  v_owner1 UUID := gen_random_uuid();
-  v_owner2 UUID := gen_random_uuid();
+  v_owner1 UUID;
+  v_owner2 UUID;
   v_comp   UUID;
-  v_m1     UUID;
-  v_m2     UUID;
 BEGIN
-  INSERT INTO auth.users (
-    id, instance_id, aud, role, email, encrypted_password, email_confirmed_at,
-    raw_app_meta_data, raw_user_meta_data, created_at, updated_at
-  ) VALUES
-    (v_owner1, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated',
-     'conc.owner1@test.forge', '', now(), '{}', '{"full_name":"Conc Owner 1"}', now(), now()),
-    (v_owner2, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated',
-     'conc.owner2@test.forge', '', now(), '{}', '{"full_name":"Conc Owner 2"}', now(), now());
+  SELECT id INTO v_owner1 FROM auth.users WHERE email = 'conc.owner1@test.forge';
+  SELECT id INTO v_owner2 FROM auth.users WHERE email = 'conc.owner2@test.forge';
 
   PERFORM set_config('role', 'authenticated', true);
   PERFORM set_config('request.jwt.claims', json_build_object('sub', v_owner1, 'role', 'authenticated')::text, true);
+
   SELECT (public.create_company_with_owner(
     'Concurrency Test Co', 'Concurrency Test S.L.', 'B99999999', '', 'Madrid', '', 'conc@test.forge', '', 21, 'Sede'
   ) ->> 'company_id')::uuid INTO v_comp;
 
-  SELECT id INTO v_m1
-  FROM public.company_memberships
-  WHERE company_id = v_comp AND user_id = v_owner1;
-
-  PERFORM set_config('role', 'postgres', true);
+  RESET ROLE;
   INSERT INTO public.company_memberships (
     company_id, user_id, role_key, display_name, email, membership_status, initials, color
   ) VALUES (
     v_comp, v_owner2, 'owner', 'Conc Owner 2', 'conc.owner2@test.forge', 'active', 'C2', '#17191C'
-  ) RETURNING id INTO v_m2;
+  );
 
-  RAISE NOTICE 'FIXTURE: company_id=%, owner1_uid=%, owner1_mem=%, owner2_uid=%, owner2_mem=%',
-    v_comp, v_owner1, v_m1, v_owner2, v_m2;
+  RAISE NOTICE 'FIXTURE READY: company_id=%, owner1=%, owner2=%', v_comp, v_owner1, v_owner2;
 END;
 $$;
+
+COMMIT;
 */
 
 -- -----------------------------------------------------------------------------
--- SECTION B: Manual 2-session verification matrix (run against staging fixture)
--- Before each scenario, reset both rows to role_key='owner', status='active'.
--- Execute Session A up to its pause point (BEFORE COMMIT), then execute
--- Session B (it will BLOCK on pg_advisory_xact_lock), then COMMIT Session A.
+-- SECTION B: Copy-paste two-session SQL blocks (NO placeholders to edit)
+-- Use TWO separate psql terminals. Before each scenario, reset both owners:
+--
+--   UPDATE public.company_memberships
+--   SET role_key = 'owner', membership_status = 'active'
+--   WHERE email IN ('conc.owner1@test.forge', 'conc.owner2@test.forge')
+--     AND company_id = (SELECT id FROM public.companies WHERE tax_id = 'B99999999');
 -- -----------------------------------------------------------------------------
 
 -- === SCENARIO 1: Two simultaneous owner demotions (via RPC) ===
--- Session A:
+-- Terminal A:
 --   BEGIN;
+--   SELECT set_config('request.jwt.claims', json_build_object('sub', (SELECT id FROM auth.users WHERE email = 'conc.owner1@test.forge'), 'role', 'authenticated')::text, true);
+--   SELECT set_config('app.target_mem', (SELECT id::text FROM public.company_memberships WHERE email = 'conc.owner2@test.forge' AND company_id = (SELECT id FROM public.companies WHERE tax_id = 'B99999999')), true);
 --   SELECT set_config('role', 'authenticated', true);
---   SELECT set_config('request.jwt.claims', '{"sub":"<OWNER1_UID>","role":"authenticated"}', true);
---   SELECT public.update_member_role('<OWNER2_MEM>', 'admin');
---   -- (Keep open, do NOT commit yet)
+--   SELECT public.update_member_role(current_setting('app.target_mem')::uuid, 'admin');
+--   -- Pause here before COMMIT
 --
--- Session B (blocks until Session A commits, then fails with 23514 cannot_remove_last_owner):
+-- Terminal B (blocks on advisory lock until Terminal A commits):
 --   BEGIN;
+--   SELECT set_config('request.jwt.claims', json_build_object('sub', (SELECT id FROM auth.users WHERE email = 'conc.owner2@test.forge'), 'role', 'authenticated')::text, true);
+--   SELECT set_config('app.target_mem', (SELECT id::text FROM public.company_memberships WHERE email = 'conc.owner1@test.forge' AND company_id = (SELECT id FROM public.companies WHERE tax_id = 'B99999999')), true);
 --   SELECT set_config('role', 'authenticated', true);
---   SELECT set_config('request.jwt.claims', '{"sub":"<OWNER2_UID>","role":"authenticated"}', true);
---   SELECT public.update_member_role('<OWNER1_MEM>', 'admin');
+--   SELECT public.update_member_role(current_setting('app.target_mem')::uuid, 'admin');
 --   COMMIT;
 --
--- Session A:
+-- Terminal A:
 --   COMMIT;
--- Expected: Session A succeeds, Session B fails (23514). Active owners = 1.
 
 -- === SCENARIO 2: Simultaneous suspension and demotion ===
--- Session A:
+-- Terminal A:
 --   BEGIN;
+--   SELECT set_config('request.jwt.claims', json_build_object('sub', (SELECT id FROM auth.users WHERE email = 'conc.owner1@test.forge'), 'role', 'authenticated')::text, true);
+--   SELECT set_config('app.target_mem', (SELECT id::text FROM public.company_memberships WHERE email = 'conc.owner2@test.forge' AND company_id = (SELECT id FROM public.companies WHERE tax_id = 'B99999999')), true);
 --   SELECT set_config('role', 'authenticated', true);
---   SELECT set_config('request.jwt.claims', '{"sub":"<OWNER1_UID>","role":"authenticated"}', true);
---   SELECT public.set_membership_status('<OWNER2_MEM>', 'suspended');
+--   SELECT public.set_membership_status(current_setting('app.target_mem')::uuid, 'suspended');
 --
--- Session B (blocks until Session A commits, then fails with 23514 or forbidden_roles_manage):
+-- Terminal B:
 --   BEGIN;
+--   SELECT set_config('request.jwt.claims', json_build_object('sub', (SELECT id FROM auth.users WHERE email = 'conc.owner2@test.forge'), 'role', 'authenticated')::text, true);
+--   SELECT set_config('app.target_mem', (SELECT id::text FROM public.company_memberships WHERE email = 'conc.owner1@test.forge' AND company_id = (SELECT id FROM public.companies WHERE tax_id = 'B99999999')), true);
 --   SELECT set_config('role', 'authenticated', true);
---   SELECT set_config('request.jwt.claims', '{"sub":"<OWNER2_UID>","role":"authenticated"}', true);
---   SELECT public.update_member_role('<OWNER1_MEM>', 'admin');
+--   SELECT public.update_member_role(current_setting('app.target_mem')::uuid, 'admin');
 --   COMMIT;
 --
--- Session A:
+-- Terminal A:
 --   COMMIT;
--- Expected: Active owners = 1.
 
--- === SCENARIO 3: Concurrent DELETE of both active owners (direct SQL / admin) ===
--- Session A (as postgres / privileged maintenance role):
+-- === SCENARIO 3: Concurrent DELETE of both active owners ===
+-- Terminal A (as privileged user):
 --   BEGIN;
---   DELETE FROM public.company_memberships WHERE id = '<OWNER2_MEM>';
+--   DELETE FROM public.company_memberships WHERE email = 'conc.owner2@test.forge' AND company_id = (SELECT id FROM public.companies WHERE tax_id = 'B99999999');
 --
--- Session B (blocks on private.acquire_company_lock inside trg_prevent_last_owner_loss):
+-- Terminal B (as privileged user):
 --   BEGIN;
---   DELETE FROM public.company_memberships WHERE id = '<OWNER1_MEM>';
+--   DELETE FROM public.company_memberships WHERE email = 'conc.owner1@test.forge' AND company_id = (SELECT id FROM public.companies WHERE tax_id = 'B99999999');
 --   COMMIT;
 --
--- Session A:
+-- Terminal A:
 --   COMMIT;
--- Expected: Session A succeeds, Session B raises 23514 cannot_remove_last_owner. Active owners = 1.
 
 -- === SCENARIO 4: Simultaneous revocation and role change ===
--- Session A:
+-- Terminal A:
 --   BEGIN;
+--   SELECT set_config('request.jwt.claims', json_build_object('sub', (SELECT id FROM auth.users WHERE email = 'conc.owner1@test.forge'), 'role', 'authenticated')::text, true);
+--   SELECT set_config('app.target_mem', (SELECT id::text FROM public.company_memberships WHERE email = 'conc.owner2@test.forge' AND company_id = (SELECT id FROM public.companies WHERE tax_id = 'B99999999')), true);
 --   SELECT set_config('role', 'authenticated', true);
---   SELECT set_config('request.jwt.claims', '{"sub":"<OWNER1_UID>","role":"authenticated"}', true);
---   SELECT public.set_membership_status('<OWNER2_MEM>', 'revoked');
+--   SELECT public.set_membership_status(current_setting('app.target_mem')::uuid, 'revoked');
 --
--- Session B (blocks until Session A commits, then fails with 23514 or forbidden_roles_manage):
+-- Terminal B:
 --   BEGIN;
+--   SELECT set_config('request.jwt.claims', json_build_object('sub', (SELECT id FROM auth.users WHERE email = 'conc.owner2@test.forge'), 'role', 'authenticated')::text, true);
+--   SELECT set_config('app.target_mem', (SELECT id::text FROM public.company_memberships WHERE email = 'conc.owner1@test.forge' AND company_id = (SELECT id FROM public.companies WHERE tax_id = 'B99999999')), true);
 --   SELECT set_config('role', 'authenticated', true);
---   SELECT set_config('request.jwt.claims', '{"sub":"<OWNER2_UID>","role":"authenticated"}', true);
---   SELECT public.update_member_role('<OWNER1_MEM>', 'manager');
+--   SELECT public.update_member_role(current_setting('app.target_mem')::uuid, 'manager');
 --   COMMIT;
 --
--- Session A:
+-- Terminal A:
 --   COMMIT;
--- Expected: Active owners = 1.
 
 -- -----------------------------------------------------------------------------
--- SECTION C: Automated two-session runner via psql (bash snippet — staging only)
--- Save and run locally against a disposable staging DB URL ($STAGING_DB_URL):
---
---   for scenario in demote_demote suspend_demote delete_delete revoke_role; do
---     # Start Session A holding lock for 2s before COMMIT
---     # Start Session B after 0.3s so it contends on the advisory lock
---     # Verify exactly 1 succeeded, 1 failed (23514/40001/42501), and active owners >= 1
---   done
+-- SECTION C: Automated bash + psql runner (copy-paste once with STAGING_DB_URL)
+-- Automatically creates fixture, runs ALL scenarios with 2 real psql sessions
+-- (READ COMMITTED + REPEATABLE READ), verifies active_owners >= 1, and cleans up.
 -- -----------------------------------------------------------------------------
+/*
+#!/usr/bin/env bash
+set -euo pipefail
+: "${STAGING_DB_URL:?Export STAGING_DB_URL first}"
+
+cleanup() {
+  psql "$STAGING_DB_URL" -v ON_ERROR_STOP=1 -q <<'SQL'
+BEGIN;
+ALTER TABLE public.company_memberships DISABLE TRIGGER trg_prevent_last_owner_loss;
+DELETE FROM public.companies WHERE tax_id = 'B99999999';
+DELETE FROM auth.users WHERE email IN ('conc.owner1@test.forge', 'conc.owner2@test.forge');
+ALTER TABLE public.company_memberships ENABLE TRIGGER trg_prevent_last_owner_loss;
+COMMIT;
+SQL
+}
+trap cleanup EXIT
+
+setup_fixture() {
+  cleanup
+  psql "$STAGING_DB_URL" -v ON_ERROR_STOP=1 -q <<'SQL'
+BEGIN;
+INSERT INTO auth.users (id, instance_id, aud, role, email, encrypted_password, email_confirmed_at, raw_app_meta_data, raw_user_meta_data, created_at, updated_at)
+VALUES
+  (gen_random_uuid(), '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'conc.owner1@test.forge', '', now(), '{}', '{"full_name":"Conc Owner 1"}', now(), now()),
+  (gen_random_uuid(), '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'conc.owner2@test.forge', '', now(), '{}', '{"full_name":"Conc Owner 2"}', now(), now());
+DO $$
+DECLARE v_o1 UUID; v_o2 UUID; v_c UUID;
+BEGIN
+  SELECT id INTO v_o1 FROM auth.users WHERE email = 'conc.owner1@test.forge';
+  SELECT id INTO v_o2 FROM auth.users WHERE email = 'conc.owner2@test.forge';
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', v_o1, 'role', 'authenticated')::text, true);
+  PERFORM set_config('role', 'authenticated', true);
+  SELECT (public.create_company_with_owner('Concurrency Test Co', 'Concurrency Test S.L.', 'B99999999', '', 'Madrid', '', 'conc@test.forge', '', 21, 'Sede') ->> 'company_id')::uuid INTO v_c;
+  RESET ROLE;
+  INSERT INTO public.company_memberships (company_id, user_id, role_key, display_name, email, membership_status, initials, color)
+  VALUES (v_c, v_o2, 'owner', 'Conc Owner 2', 'conc.owner2@test.forge', 'active', 'C2', '#17191C');
+END $$;
+COMMIT;
+SQL
+}
+
+run_case() {
+  local name="$1" iso="$2"
+  setup_fixture
+  local u1 u2 m1 m2 sql_a sql_b log_a log_b fail_log rc_a=0 rc_b=0 owners
+  u1=$(psql "$STAGING_DB_URL" -tA -v ON_ERROR_STOP=1 -c "SELECT id FROM auth.users WHERE email = 'conc.owner1@test.forge';")
+  u2=$(psql "$STAGING_DB_URL" -tA -v ON_ERROR_STOP=1 -c "SELECT id FROM auth.users WHERE email = 'conc.owner2@test.forge';")
+  m1=$(psql "$STAGING_DB_URL" -tA -v ON_ERROR_STOP=1 -c "SELECT id FROM public.company_memberships WHERE email = 'conc.owner1@test.forge' AND company_id = (SELECT id FROM public.companies WHERE tax_id = 'B99999999');")
+  m2=$(psql "$STAGING_DB_URL" -tA -v ON_ERROR_STOP=1 -c "SELECT id FROM public.company_memberships WHERE email = 'conc.owner2@test.forge' AND company_id = (SELECT id FROM public.companies WHERE tax_id = 'B99999999');")
+  [[ -n "$u1" && -n "$u2" && -n "$m1" && -n "$m2" ]] || { echo "FAIL [$name]: missing fixture UUIDs"; exit 1; }
+
+  local auth1="SELECT set_config('request.jwt.claims', json_build_object('sub','$u1','role','authenticated')::text, true); SELECT set_config('role','authenticated',true);"
+  local auth2="SELECT set_config('request.jwt.claims', json_build_object('sub','$u2','role','authenticated')::text, true); SELECT set_config('role','authenticated',true);"
+
+  case "$name" in
+    1_demote_demote_rpc)
+      sql_a="$auth1 SELECT public.update_member_role('$m2'::uuid,'admin');"
+      sql_b="$auth2 SELECT public.update_member_role('$m1'::uuid,'admin');" ;;
+    1b_demote_demote_sql_trigger|5_rr_demote_sql_trigger)
+      sql_a="UPDATE public.company_memberships SET role_key='admin' WHERE id='$m2'::uuid;"
+      sql_b="UPDATE public.company_memberships SET role_key='admin' WHERE id='$m1'::uuid;" ;;
+    2_suspend_demote)
+      sql_a="$auth1 SELECT public.set_membership_status('$m2'::uuid,'suspended');"
+      sql_b="$auth2 SELECT public.update_member_role('$m1'::uuid,'admin');" ;;
+    3_delete_delete|6_rr_delete_delete)
+      sql_a="DELETE FROM public.company_memberships WHERE id='$m2'::uuid;"
+      sql_b="DELETE FROM public.company_memberships WHERE id='$m1'::uuid;" ;;
+    4_revoke_role)
+      sql_a="$auth1 SELECT public.set_membership_status('$m2'::uuid,'revoked');"
+      sql_b="$auth2 SELECT public.update_member_role('$m1'::uuid,'manager');" ;;
+    *)
+      echo "FAIL [$name]: unknown case"; exit 1 ;;
+  esac
+
+  log_a=$(mktemp); log_b=$(mktemp)
+
+  (psql "$STAGING_DB_URL" -v ON_ERROR_STOP=1 -v VERBOSITY=verbose <<SQL
+BEGIN ISOLATION LEVEL $iso;
+$sql_a
+SELECT pg_sleep(2);
+COMMIT;
+SQL
+  ) >"$log_a" 2>&1 &
+  local pid_a=$!
+
+  sleep 0.4
+
+  (psql "$STAGING_DB_URL" -v ON_ERROR_STOP=1 -v VERBOSITY=verbose <<SQL
+BEGIN ISOLATION LEVEL $iso;
+$sql_b
+COMMIT;
+SQL
+  ) >"$log_b" 2>&1 &
+  local pid_b=$!
+
+  wait "$pid_a" || rc_a=$?
+  wait "$pid_b" || rc_b=$?
+
+  owners=$(psql "$STAGING_DB_URL" -tA -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM public.company_memberships WHERE company_id = (SELECT id FROM public.companies WHERE tax_id = 'B99999999') AND role_key = 'owner' AND membership_status = 'active' AND user_id IS NOT NULL;")
+
+  if [[ "$owners" -lt 1 ]]; then
+    echo "FAIL [$name]: active_owners=$owners"; cat "$log_a"; cat "$log_b"; rm -f "$log_a" "$log_b"; exit 1
+  fi
+  if [[ $rc_a -eq 0 && $rc_b -ne 0 ]]; then
+    fail_log="$log_b"
+  elif [[ $rc_a -ne 0 && $rc_b -eq 0 ]]; then
+    fail_log="$log_a"
+  else
+    echo "FAIL [$name]: expected 1 pass & 1 fail (rc_a=$rc_a rc_b=$rc_b active_owners=$owners)"
+    cat "$log_a"; cat "$log_b"; rm -f "$log_a" "$log_b"; exit 1
+  fi
+  if ! grep -qE 'ERROR:  (23514|40001|42501):' "$fail_log"; then
+    echo "FAIL [$name]: failing session did not return expected SQLSTATE (23514/40001/42501)"
+    cat "$fail_log"; rm -f "$log_a" "$log_b"; exit 1
+  fi
+  echo "PASS [$name] (rc_a=$rc_a rc_b=$rc_b active_owners=$owners)"
+  rm -f "$log_a" "$log_b"
+}
+
+run_case "1_demote_demote_rpc" "READ COMMITTED"
+run_case "1b_demote_demote_sql_trigger" "READ COMMITTED"
+run_case "2_suspend_demote" "READ COMMITTED"
+run_case "3_delete_delete" "READ COMMITTED"
+run_case "4_revoke_role" "READ COMMITTED"
+run_case "5_rr_demote_sql_trigger" "REPEATABLE READ"
+run_case "6_rr_delete_delete" "REPEATABLE READ"
+
+echo "ALL CONCURRENCY SCENARIOS PASSED."
+*/
 
 -- -----------------------------------------------------------------------------
--- SECTION D: Optional REPEATABLE READ conflict-detection check (2 sessions)
--- Repeat Scenario 1 and Scenario 3 with:
---   BEGIN ISOLATION LEVEL REPEATABLE READ;
--- Expected: Session B aborts with ERRCODE 40001 (serialization_failure) or
---           23514 (cannot_remove_last_owner). Active owners ALWAYS >= 1.
+-- SECTION D: Safe Staging cleanup (run alone if you executed Section A manually)
+-- Disables and re-enables trg_prevent_last_owner_loss atomically in one txn.
 -- -----------------------------------------------------------------------------
+/*
+BEGIN;
+ALTER TABLE public.company_memberships DISABLE TRIGGER trg_prevent_last_owner_loss;
+DELETE FROM public.companies WHERE tax_id = 'B99999999';
+DELETE FROM auth.users WHERE email IN ('conc.owner1@test.forge', 'conc.owner2@test.forge');
+ALTER TABLE public.company_memberships ENABLE TRIGGER trg_prevent_last_owner_loss;
+COMMIT;
+*/
 
 -- -----------------------------------------------------------------------------
 -- SECTION E: Structural assertion (safe to run inside single transaction/ROLLBACK)
@@ -272,7 +403,7 @@ BEGIN
       )
   ), 'Data integrity violation: found active company without an active owner';
 
-  RAISE NOTICE 'PASS STRUCTURAL CONCURRENCY CHECKS. Run Sections A-D with TWO real sessions before approving Phase 1.';
+  RAISE NOTICE 'PASS STRUCTURAL CONCURRENCY CHECKS. Run Section C against STAGING_DB_URL before approving Phase 1.';
 END;
 $$;
 
