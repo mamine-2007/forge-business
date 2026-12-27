@@ -1,0 +1,6 @@
+{
+  "name": "FORGE",
+  "description": "Sistema operativo de gestión empresarial para empresas de construcción, instalaciones y reformas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

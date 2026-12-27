@@ -1,0 +1,136 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-forge-obsidian: #101113;
+  --color-forge-ink: #17191C;
+  --color-forge-surface: #FFFFFF;
+  --color-forge-canvas: #F7F8FA;
+  --color-forge-subtle: #EEF0F3;
+  --color-forge-muted: #8A9099;
+  --color-forge-border: #E6E8EC;
+  --color-forge-border-strong: #D5D9E0;
+  --color-forge-accent: #F28C28;
+  --color-forge-accent-hover: #DF7A17;
+  --color-forge-accent-soft: #FFF5EB;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--color-forge-canvas);
+    color: var(--color-forge-ink);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  button,
+  a,
+  select,
+  input,
+  textarea {
+    transition-property: color, background-color, border-color, opacity, transform, box-shadow;
+    transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+    transition-duration: 160ms;
+  }
+
+  /* Subtle sleek scrollbars */
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #D1D5DB;
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #9CA3AF;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Dark sidebar scrollbar */
+.sidebar-scroll::-webkit-scrollbar-thumb {
+  background: #2C2F36;
+}
+.sidebar-scroll::-webkit-scrollbar-thumb:hover {
+  background: #3F434D;
+}
+
+/* Refined micro-interactions (compositor-only) */
+@keyframes forgeViewIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes forgeModalIn {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes forgeBackdropIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.forge-view-enter {
+  animation: forgeViewIn 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.forge-modal-enter {
+  animation: forgeModalIn 190ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.forge-backdrop-enter {
+  animation: forgeBackdropIn 150ms ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .forge-view-enter,
+  .forge-modal-enter,
+  .forge-backdrop-enter {
+    animation: none !important;
+  }
+  button, a, select, input, textarea {
+    transition-duration: 0ms !important;
+  }
+}
+
+@media print {
+  body {
+    background: #ffffff !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-area {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+    border: none !important;
+  }
+}
