@@ -282,6 +282,33 @@ export function translateSaasError(err: { code?: string; message?: string } | nu
   if (msg.includes('invalid_supervision_roles')) {
     return 'Solo se puede asignar un trabajador a un encargado.';
   }
+  if (msg.includes('invalid_supervision_status')) {
+    return 'La supervisión solo permite un encargado y un trabajador con membresía activa.';
+  }
+  if (msg.includes('invalid_supervision_parameters')) {
+    return 'Los parámetros de supervisión no son válidos.';
+  }
+  if (msg.includes('immutable_company_id')) {
+    return 'No está permitido mover una membresía a otra empresa.';
+  }
+  if (msg.includes('cannot_modify_own_permissions')) {
+    return 'No puedes modificar tus propios permisos.';
+  }
+  if (msg.includes('invitation_not_revokable')) {
+    return 'Esta invitación ya no se puede revocar.';
+  }
+  if (msg.includes('invalid_invitation_id')) {
+    return 'Identificador de invitación no válido.';
+  }
+  if (msg.includes('invalid_company_id')) {
+    return 'Identificador de empresa no válido.';
+  }
+  if (msg.includes('invalid_membership_id')) {
+    return 'Identificador de membresía no válido.';
+  }
+  if (msg.includes('queue_full')) {
+    return 'Esta empresa ha alcanzado el límite temporal de solicitudes pendientes.';
+  }
   if (msg.includes('invitation_membership_company_mismatch')) {
     return 'La ficha de miembro no pertenece a la empresa indicada.';
   }
@@ -338,6 +365,12 @@ export function translateSaasError(err: { code?: string; message?: string } | nu
   }
   if (msg.includes('invalid_vat_rate')) {
     return 'El porcentaje de IVA debe estar entre 0 y 100.';
+  }
+  if (msg.includes('invalid_iban_length')) {
+    return 'El IBAN no puede superar los 64 caracteres.';
+  }
+  if (msg.includes('invalid_prefix_length')) {
+    return 'Los prefijos deben tener entre 1 y 12 caracteres.';
   }
   if (msg.includes('invalid_status_transition')) {
     return 'Transición de estado de membresía no permitida.';

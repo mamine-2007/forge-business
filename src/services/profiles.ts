@@ -46,8 +46,8 @@ export async function updateMyProfile(
   const payload: Record<string, unknown> = {};
   if (patch.fullName !== undefined) {
     const clean = patch.fullName.trim();
-    if (clean.length < 2) {
-      return { ok: false, error: 'El nombre completo debe tener al menos 2 caracteres.' };
+    if (clean.length < 2 || clean.length > 120) {
+      return { ok: false, error: 'El nombre completo debe tener entre 2 y 120 caracteres.' };
     }
     payload.full_name = clean;
   }

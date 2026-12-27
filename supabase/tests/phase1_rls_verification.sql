@@ -69,6 +69,57 @@ BEGIN
     ), 'SETUP FAILED: ENABLE + FORCE RLS missing on ' || v_tbl;
   END LOOP;
 
+  -- 0b. SECURITY DEFINER hygiene check: EVERY SECURITY DEFINER function in public/private
+  --     must lock search_path to empty string.
+  ASSERT NOT EXISTS (
+    SELECT 1
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname IN ('public', 'private')
+      AND p.prosecdef = true
+      AND NOT EXISTS (
+        SELECT 1
+        FROM unnest(coalesce(p.proconfig, ARRAY[]::text[])) cfg
+        WHERE cfg IN ('search_path=""', 'search_path=')
+      )
+  ), 'SETUP FAILED: SECURITY DEFINER function missing locked search_path = ''''';
+
+  -- 0c. Effective privilege matrix (has_table_privilege / has_column_privilege / has_function_privilege)
+  ASSERT NOT has_table_privilege('anon', 'public.companies', 'SELECT'), 'PRIV FAILED: anon SELECT companies';
+  ASSERT NOT has_table_privilege('anon', 'public.company_operational_profiles', 'SELECT'), 'PRIV FAILED: anon SELECT company_operational_profiles';
+  ASSERT NOT has_table_privilege('anon', 'private.join_code_attempts', 'SELECT'), 'PRIV FAILED: anon SELECT join_code_attempts';
+  ASSERT NOT has_table_privilege('authenticated', 'private.join_code_attempts', 'SELECT'), 'PRIV FAILED: authenticated SELECT join_code_attempts';
+  ASSERT NOT has_table_privilege('authenticated', 'public.company_memberships', 'INSERT'), 'PRIV FAILED: authenticated INSERT company_memberships';
+  ASSERT NOT has_table_privilege('authenticated', 'public.company_memberships', 'UPDATE'), 'PRIV FAILED: authenticated UPDATE company_memberships';
+  ASSERT NOT has_table_privilege('authenticated', 'public.company_memberships', 'DELETE'), 'PRIV FAILED: authenticated DELETE company_memberships';
+  ASSERT NOT has_table_privilege('authenticated', 'public.audit_logs', 'INSERT'), 'PRIV FAILED: authenticated INSERT audit_logs';
+  ASSERT NOT has_table_privilege('authenticated', 'public.audit_logs', 'UPDATE'), 'PRIV FAILED: authenticated UPDATE audit_logs';
+  ASSERT NOT has_table_privilege('authenticated', 'public.audit_logs', 'DELETE'), 'PRIV FAILED: authenticated DELETE audit_logs';
+  ASSERT NOT has_table_privilege('authenticated', 'public.audit_logs', 'TRUNCATE'), 'PRIV FAILED: authenticated TRUNCATE audit_logs';
+
+  ASSERT NOT has_column_privilege('authenticated', 'public.companies', 'iban', 'SELECT'), 'PRIV FAILED: authenticated SELECT companies.iban';
+  ASSERT NOT has_column_privilege('authenticated', 'public.companies', 'worker_join_code_hash', 'SELECT'), 'PRIV FAILED: authenticated SELECT companies.worker_join_code_hash';
+  ASSERT NOT has_column_privilege('authenticated', 'public.companies', 'billing_customer_id', 'SELECT'), 'PRIV FAILED: authenticated SELECT companies.billing_customer_id';
+  ASSERT NOT has_column_privilege('authenticated', 'public.companies', 'plan_code', 'SELECT'), 'PRIV FAILED: authenticated SELECT companies.plan_code';
+  ASSERT NOT has_column_privilege('authenticated', 'public.companies', 'subscription_status', 'SELECT'), 'PRIV FAILED: authenticated SELECT companies.subscription_status';
+  ASSERT NOT has_column_privilege('authenticated', 'public.employee_invitations', 'token_hash', 'SELECT'), 'PRIV FAILED: authenticated SELECT employee_invitations.token_hash';
+
+  ASSERT NOT has_function_privilege('anon', 'public.create_company_with_owner(text,text,text,text,text,text,text,text,numeric,text)', 'EXECUTE'), 'PRIV FAILED: anon EXECUTE create_company_with_owner';
+  ASSERT NOT has_function_privilege('anon', 'public.get_company_banking_info(uuid)', 'EXECUTE'), 'PRIV FAILED: anon EXECUTE get_company_banking_info';
+  ASSERT NOT has_function_privilege('anon', 'public.submit_join_code_request(text)', 'EXECUTE'), 'PRIV FAILED: anon EXECUTE submit_join_code_request';
+  ASSERT NOT has_function_privilege('anon', 'public.update_member_role(uuid,text)', 'EXECUTE'), 'PRIV FAILED: anon EXECUTE update_member_role';
+  ASSERT NOT has_function_privilege('authenticated', 'private.has_permission_internal(uuid,text,uuid)', 'EXECUTE'), 'PRIV FAILED: authenticated EXECUTE has_permission_internal';
+  ASSERT NOT has_function_privilege('authenticated', 'private.get_member_role_internal(uuid,uuid)', 'EXECUTE'), 'PRIV FAILED: authenticated EXECUTE get_member_role_internal';
+  ASSERT NOT has_function_privilege('authenticated', 'private.is_company_member_internal(uuid,uuid)', 'EXECUTE'), 'PRIV FAILED: authenticated EXECUTE is_company_member_internal';
+  ASSERT NOT has_function_privilege('authenticated', 'private.write_audit_log(uuid,text,text,text,jsonb,jsonb)', 'EXECUTE'), 'PRIV FAILED: authenticated EXECUTE write_audit_log';
+  ASSERT NOT has_function_privilege('authenticated', 'private.request_ip_hash()', 'EXECUTE'), 'PRIV FAILED: authenticated EXECUTE request_ip_hash';
+  ASSERT NOT has_function_privilege('authenticated', 'private.validate_member_supervision()', 'EXECUTE'), 'PRIV FAILED: authenticated EXECUTE validate_member_supervision';
+  ASSERT NOT has_function_privilege('authenticated', 'private.prevent_last_owner_loss()', 'EXECUTE'), 'PRIV FAILED: authenticated EXECUTE prevent_last_owner_loss';
+  ASSERT NOT has_function_privilege('authenticated', 'private.handle_new_auth_user()', 'EXECUTE'), 'PRIV FAILED: authenticated EXECUTE handle_new_auth_user';
+  ASSERT NOT has_function_privilege('authenticated', 'private.validate_profile_active_company()', 'EXECUTE'), 'PRIV FAILED: authenticated EXECUTE validate_profile_active_company';
+  ASSERT NOT has_function_privilege('authenticated', 'private.prevent_audit_log_mutation()', 'EXECUTE'), 'PRIV FAILED: authenticated EXECUTE prevent_audit_log_mutation';
+  RAISE NOTICE 'PASS 0: pgcrypto, FORCE RLS, SECURITY DEFINER search_path, and effective privileges verified';
+
   -- Insert isolated test users inside rolled-back transaction
   INSERT INTO auth.users (
     id, instance_id, aud, role, email, encrypted_password, email_confirmed_at,
@@ -112,8 +163,9 @@ BEGIN
   ASSERT (public.get_join_code_status(v_comp_a) ->> 'enabled')::boolean = true, 'TEST 3 FAILED: join code status';
   RAISE NOTICE 'PASS 3: High-entropy join code rotation & owner-only sensitive getters verified';
 
-  -- TEST 4: Cross-company isolation by direct UUID (Owner B cannot see ANY Company A table)
+  -- TEST 4: Cross-company isolation by direct UUID (independent Owner B with own Company B2)
   PERFORM set_config('request.jwt.claims', json_build_object('sub', v_owner_b, 'role', 'authenticated')::text, true);
+  PERFORM public.create_company_with_owner('Sevilla Independent', 'Sevilla Ind. S.L.', 'B00000003', 'C/ Ind', 'Sevilla', '600000003', 's@test.es', 'ES9121000418450200051332', 21, 'Sede Sevilla');
   SELECT count(*) INTO v_count FROM public.companies WHERE id = v_comp_a;
   ASSERT v_count = 0, 'TEST 4 FAILED: foreign owner read companies';
   SELECT count(*) INTO v_count FROM public.company_operational_profiles WHERE company_id = v_comp_a;
@@ -126,7 +178,35 @@ BEGIN
   ASSERT v_count = 0, 'TEST 4 FAILED: foreign owner read invitations';
   SELECT count(*) INTO v_count FROM public.audit_logs WHERE company_id = v_comp_a;
   ASSERT v_count = 0, 'TEST 4 FAILED: foreign owner read audit logs';
-  RAISE NOTICE 'PASS 4: Cross-company UUID isolation verified across all tables';
+  -- Cross-company RPC write/read denial for independent Owner B targeting Company A
+  v_failed := false;
+  BEGIN PERFORM public.get_company_banking_info(v_comp_a); EXCEPTION WHEN insufficient_privilege THEN v_failed := true; END;
+  ASSERT v_failed, 'TEST 4 FAILED: Owner B read Company A banking info!';
+  v_failed := false;
+  BEGIN PERFORM public.get_company_billing_info(v_comp_a); EXCEPTION WHEN insufficient_privilege THEN v_failed := true; END;
+  ASSERT v_failed, 'TEST 4 FAILED: Owner B read Company A billing info!';
+  v_failed := false;
+  BEGIN PERFORM public.get_join_code_status(v_comp_a); EXCEPTION WHEN insufficient_privilege THEN v_failed := true; END;
+  ASSERT v_failed, 'TEST 4 FAILED: Owner B read Company A join code status!';
+  v_failed := false;
+  BEGIN PERFORM public.update_company_settings(v_comp_a, 'Hacked', 'Hacked S.L.', 'B99999999', '', 'Sevilla', '', 'x@test.es', 'ES0000000000000000000000', 21, 'X', 'PRE', 'FAC'); EXCEPTION WHEN insufficient_privilege THEN v_failed := true; END;
+  ASSERT v_failed, 'TEST 4 FAILED: Owner B modified Company A settings!';
+  v_failed := false;
+  BEGIN PERFORM public.rotate_worker_join_code(v_comp_a, 7); EXCEPTION WHEN insufficient_privilege THEN v_failed := true; END;
+  ASSERT v_failed, 'TEST 4 FAILED: Owner B rotated Company A join code!';
+  v_failed := false;
+  BEGIN PERFORM public.revoke_worker_join_code(v_comp_a); EXCEPTION WHEN insufficient_privilege THEN v_failed := true; END;
+  ASSERT v_failed, 'TEST 4 FAILED: Owner B revoked Company A join code!';
+  v_failed := false;
+  BEGIN PERFORM public.update_member_role(v_mem_owner, 'employee'); EXCEPTION WHEN insufficient_privilege THEN v_failed := true; END;
+  ASSERT v_failed, 'TEST 4 FAILED: Owner B changed Company A owner role!';
+  v_failed := false;
+  BEGIN PERFORM public.set_membership_status(v_mem_owner, 'suspended'); EXCEPTION WHEN insufficient_privilege THEN v_failed := true; END;
+  ASSERT v_failed, 'TEST 4 FAILED: Owner B suspended Company A owner!';
+  v_failed := false;
+  BEGIN PERFORM public.upsert_member_compensation(v_mem_owner, 0); EXCEPTION WHEN insufficient_privilege THEN v_failed := true; END;
+  ASSERT v_failed, 'TEST 4 FAILED: Owner B altered Company A compensation!';
+  RAISE NOTICE 'PASS 4: Cross-company UUID read/write isolation verified between two independent Owners';
 
   -- TEST 5: Persisted burst rate-limiting (3 failures/1min) & old rotated code rejection
   PERFORM set_config('request.jwt.claims', json_build_object('sub', v_brute, 'role', 'authenticated')::text, true);
@@ -171,6 +251,67 @@ BEGIN
     SELECT public.rotate_worker_join_code(v_comp_a, 7) ->> 'join_code' INTO v_join_code;
   END;
   RAISE NOTICE 'PASS 5b: Expired and revoked join codes rejected cleanly';
+
+  -- TEST 5c: Enabled join code with NULL expiration rejected by CHECK constraint
+  PERFORM set_config('role', 'postgres', true);
+  v_failed := false;
+  BEGIN
+    UPDATE public.companies SET worker_join_code_expires_at = NULL WHERE id = v_comp_a;
+  EXCEPTION WHEN check_violation THEN v_failed := true;
+  END;
+  ASSERT v_failed, 'TEST 5c FAILED: Enabled join code allowed NULL expiration!';
+  RAISE NOTICE 'PASS 5c: Mandatory non-null join code expiration enforced by CHECK constraint';
+
+  -- TEST 5d: IP-hash rate limiting across multiple accounts sharing the same IP
+  DECLARE
+    v_ip_users UUID[] := ARRAY[
+      gen_random_uuid(), gen_random_uuid(), gen_random_uuid(),
+      gen_random_uuid(), gen_random_uuid()
+    ];
+    u_idx INT;
+    a_idx INT;
+    v_ip_raw TEXT := '203.0.113.10';
+    v_stored_hash TEXT;
+  BEGIN
+    FOR u_idx IN 1..5 LOOP
+      INSERT INTO auth.users (
+        id, instance_id, aud, role, email, encrypted_password, email_confirmed_at,
+        raw_app_meta_data, raw_user_meta_data, created_at, updated_at
+      ) VALUES (
+        v_ip_users[u_idx], '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated',
+        'ip' || u_idx || '@test.forge', '', now(), '{}', '{"full_name":"IP Tester"}', now(), now()
+      );
+    END LOOP;
+
+    PERFORM set_config('role', 'authenticated', true);
+    PERFORM set_config('request.headers', json_build_object('x-forwarded-for', v_ip_raw)::text, true);
+
+    -- First 4 users generate 10 failed attempts total (3 + 3 + 3 + 1 = 10)
+    FOR u_idx IN 1..4 LOOP
+      PERFORM set_config('request.jwt.claims', json_build_object('sub', v_ip_users[u_idx], 'role', 'authenticated')::text, true);
+      FOR a_idx IN 1..CASE WHEN u_idx < 4 THEN 3 ELSE 1 END LOOP
+        v_res := public.submit_join_code_request('FRG-11111111-11111111-11111111-1111111' || a_idx);
+        ASSERT (v_res ->> 'ok')::boolean = false, 'TEST 5d FAILED: invalid code accepted';
+      END LOOP;
+    END LOOP;
+
+    -- 5th distinct user from SAME IP must be rate_limited immediately
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_ip_users[5], 'role', 'authenticated')::text, true);
+    v_res := public.submit_join_code_request(v_join_code);
+    ASSERT (v_res ->> 'ok')::boolean = false AND (v_res ->> 'status') = 'rate_limited',
+      'TEST 5d FAILED: shared IP burst was not rate-limited!';
+
+    PERFORM set_config('role', 'postgres', true);
+    SELECT ip_hash INTO v_stored_hash
+    FROM private.join_code_attempts
+    WHERE user_id = v_ip_users[1]
+    LIMIT 1;
+    ASSERT v_stored_hash IS NOT NULL AND length(v_stored_hash) = 64 AND v_stored_hash <> v_ip_raw,
+      'TEST 5d FAILED: IP was not stored as 64-char SHA-256 hash!';
+    PERFORM set_config('request.headers', '', true);
+    PERFORM set_config('role', 'authenticated', true);
+  END;
+  RAISE NOTICE 'PASS 5d: IP-hash rate limiting & hashed storage verified across distinct accounts';
 
   -- Worker join flow (pending -> cannot access -> cannot self-approve -> Owner approves)
   PERFORM set_config('request.jwt.claims', json_build_object('sub', v_emp_a, 'role', 'authenticated')::text, true);
@@ -246,6 +387,38 @@ BEGIN
     ASSERT v_failed, 'TEST 6b FAILED: Revoked membership reactivated via set_membership_status!';
   END;
   RAISE NOTICE 'PASS 6b: Owner-only join-code approval & revoked-state lock verified';
+
+  -- TEST 6c: Supervision rejects inactive memberships (RPC AND DB trigger)
+  DECLARE v_susp_user UUID := gen_random_uuid(); v_susp_mem UUID;
+  BEGIN
+    PERFORM set_config('role', 'postgres', true);
+    INSERT INTO auth.users (
+      id, instance_id, aud, role, email, encrypted_password, email_confirmed_at,
+      raw_app_meta_data, raw_user_meta_data, created_at, updated_at
+    ) VALUES (
+      v_susp_user, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated',
+      'inact.sup@test.forge', '', now(), '{}', '{"full_name":"Inactive Worker"}', now(), now()
+    );
+    PERFORM set_config('role', 'authenticated', true);
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_susp_user, 'role', 'authenticated')::text, true);
+    v_susp_mem := (public.submit_join_code_request(v_join_code) ->> 'membership_id')::uuid;
+    -- Pending employee cannot be supervised via RPC
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_owner_a, 'role', 'authenticated')::text, true);
+    v_failed := false;
+    BEGIN PERFORM public.set_member_supervision(v_comp_a, v_mem_mgr, v_susp_mem, true); EXCEPTION WHEN data_exception THEN v_failed := true; END;
+    ASSERT v_failed, 'TEST 6c FAILED: Pending employee assigned to manager via RPC!';
+    -- Pending employee cannot be supervised via direct INSERT (trigger-level)
+    PERFORM set_config('role', 'postgres', true);
+    v_failed := false;
+    BEGIN
+      INSERT INTO public.member_supervision (company_id, manager_membership_id, employee_membership_id)
+      VALUES (v_comp_a, v_mem_mgr, v_susp_mem);
+    EXCEPTION WHEN data_exception THEN v_failed := true;
+    END;
+    ASSERT v_failed, 'TEST 6c FAILED: Pending employee assigned to manager via direct INSERT trigger!';
+    PERFORM set_config('role', 'authenticated', true);
+  END;
+  RAISE NOTICE 'PASS 6c: Supervision active-membership invariant enforced in RPC and trigger';
 
   -- TEST 7: Employee privacy
   PERFORM set_config('request.jwt.claims', json_build_object('sub', v_emp_a, 'role', 'authenticated')::text, true);
@@ -381,7 +554,22 @@ BEGIN
   v_failed := false;
   BEGIN PERFORM public.rotate_worker_join_code(v_comp_a, 999); EXCEPTION WHEN data_exception THEN v_failed := true; END;
   ASSERT v_failed, 'TEST 10b FAILED: Expiration days > 30 accepted!';
-  RAISE NOTICE 'PASS 10b: Strict parameter validation rejects negative compensation, invalid VAT, short names & bad expiration';
+  v_failed := false;
+  BEGIN PERFORM public.upsert_member_compensation(v_mem_emp, 'NaN'::numeric); EXCEPTION WHEN data_exception THEN v_failed := true; END;
+  ASSERT v_failed, 'TEST 10b FAILED: NaN compensation accepted!';
+  v_failed := false;
+  BEGIN PERFORM public.create_employee_membership_draft(v_comp_a, 'Test NaN', 'employee', '', 'Reformas', '', 'nan@test.es', 'NaN'::numeric); EXCEPTION WHEN data_exception THEN v_failed := true; END;
+  ASSERT v_failed, 'TEST 10b FAILED: NaN compensation accepted in draft!';
+  v_failed := false;
+  BEGIN PERFORM public.update_company_settings(v_comp_a, 'Madrid Test', 'Madrid Test S.L.', 'B00000001', 'C/ Test', 'Madrid', '600000001', 'm@test.es', repeat('E', 65), 21, 'Sede', 'PRE', 'FAC'); EXCEPTION WHEN data_exception THEN v_failed := true; END;
+  ASSERT v_failed, 'TEST 10b FAILED: IBAN > 64 chars accepted!';
+  v_failed := false;
+  BEGIN PERFORM public.update_company_settings(v_comp_a, 'Madrid Test', 'Madrid Test S.L.', 'B00000001', 'C/ Test', 'Madrid', '600000001', 'm@test.es', NULL, 21, 'Sede', 'PREFIX_TOO_LONG', 'FAC'); EXCEPTION WHEN data_exception THEN v_failed := true; END;
+  ASSERT v_failed, 'TEST 10b FAILED: Prefix > 12 chars accepted!';
+  v_failed := false;
+  BEGIN PERFORM public.update_member_permissions(v_mem_owner, '{"ai.use":false}'::jsonb); EXCEPTION WHEN insufficient_privilege THEN v_failed := true; END;
+  ASSERT v_failed, 'TEST 10b FAILED: Owner modified own permissions!';
+  RAISE NOTICE 'PASS 10b: Strict validation rejects negative/NaN compensation, invalid VAT/IBAN/prefix, bad expiration & self-overrides';
 
   -- TEST 11: Invitation coherence + acceptance checks
   v_draft_id := (public.create_employee_membership_draft(v_comp_a, 'Nuevo Op', 'employee', 'Peón', 'Reformas', '', 'nuevo@test.es', NULL) ->> 'membership_id')::uuid;
@@ -418,7 +606,12 @@ BEGIN
   v_res := public.accept_employee_invitation(v_inv_token);
   ASSERT (v_res ->> 'ok')::boolean = false,
     'TEST 11 FAILED: Replayed invitation token succeeded!';
-  RAISE NOTICE 'PASS 11: Invitation coherence & acceptance validation verified';
+  -- Revoking an already-approved invitation must fail cleanly (no false audit log)
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', v_owner_a, 'role', 'authenticated')::text, true);
+  v_failed := false;
+  BEGIN PERFORM public.revoke_employee_invitation(v_inv_id); EXCEPTION WHEN data_exception THEN v_failed := true; END;
+  ASSERT v_failed, 'TEST 11 FAILED: Already-approved invitation allowed revocation!';
+  RAISE NOTICE 'PASS 11: Invitation coherence, acceptance & revocation validation verified';
 
   -- TEST 12: Direct DML, sensitive columns, and private internal helpers blocked for authenticated
   v_failed := false;
@@ -464,12 +657,18 @@ BEGIN
   v_failed := false;
   BEGIN UPDATE public.company_memberships SET user_id = NULL WHERE id = v_mem_owner; EXCEPTION WHEN check_violation THEN v_failed := true; END;
   ASSERT v_failed, 'TEST 13 FAILED: Last owner unlinked';
-  RAISE NOTICE 'PASS 13: Last owner protection verified against demotion, suspension, and unlinking';
+  v_failed := false;
+  BEGIN UPDATE public.company_memberships SET company_id = v_comp_b WHERE id = v_mem_emp; EXCEPTION WHEN insufficient_privilege THEN v_failed := true; END;
+  ASSERT v_failed, 'TEST 13 FAILED: Cross-tenant company_id move allowed!';
+  RAISE NOTICE 'PASS 13: Last owner protection & cross-tenant company_id immutability verified';
 
-  -- TEST 14: Audit log recursive redaction
-  v_redacted := private.redact_audit_json('{"name":"Test","iban":"ES64123","invite_token":"abc","hourly_cost":45,"nested":{"password":"secret","arr":[{"api_key":"xyz"}]}}'::jsonb);
+  -- TEST 14: Audit log recursive redaction (including ip_hash / ip_address / email_token)
+  v_redacted := private.redact_audit_json('{"name":"Test","iban":"ES64123","invite_token":"abc","ip_hash":"deadbeef","ip_address":"1.2.3.4","email_token":"tok","hourly_cost":45,"nested":{"password":"secret","arr":[{"api_key":"xyz"}]}}'::jsonb);
   ASSERT (v_redacted ->> 'iban') = '[REDACTED]', 'TEST 14 FAILED: iban not redacted';
   ASSERT (v_redacted ->> 'invite_token') = '[REDACTED]', 'TEST 14 FAILED: token not redacted';
+  ASSERT (v_redacted ->> 'ip_hash') = '[REDACTED]', 'TEST 14 FAILED: ip_hash not redacted';
+  ASSERT (v_redacted ->> 'ip_address') = '[REDACTED]', 'TEST 14 FAILED: ip_address not redacted';
+  ASSERT (v_redacted ->> 'email_token') = '[REDACTED]', 'TEST 14 FAILED: email_token not redacted';
   ASSERT (v_redacted ->> 'hourly_cost') = '[REDACTED]', 'TEST 14 FAILED: hourly_cost not redacted';
   ASSERT (v_redacted -> 'nested' ->> 'password') = '[REDACTED]', 'TEST 14 FAILED: nested password not redacted';
   ASSERT (v_redacted -> 'nested' -> 'arr' -> 0 ->> 'api_key') = '[REDACTED]', 'TEST 14 FAILED: array api_key not redacted';
@@ -493,11 +692,17 @@ BEGIN
   SELECT count(*) INTO v_count FROM public.member_supervision WHERE company_id = v_comp_a AND manager_membership_id = v_mem_mgr;
   ASSERT v_count = 0, 'TEST 15 FAILED: Stale supervision links not cleaned on suspend!';
 
-  PERFORM public.set_membership_status(v_mem_emp, 'suspended');
+  PERFORM public.set_membership_status(v_mem_emp, 'revoked');
+  v_failed := false;
+  BEGIN PERFORM public.upsert_member_compensation(v_mem_emp, 20.00); EXCEPTION WHEN data_exception THEN v_failed := true; END;
+  ASSERT v_failed, 'TEST 15 FAILED: Compensation updated on revoked membership!';
+  v_failed := false;
+  BEGIN PERFORM public.update_member_permissions(v_mem_emp, '{"projects.read_assigned":false}'::jsonb); EXCEPTION WHEN data_exception THEN v_failed := true; END;
+  ASSERT v_failed, 'TEST 15 FAILED: Permissions updated on revoked membership!';
   PERFORM set_config('request.jwt.claims', json_build_object('sub', v_emp_a, 'role', 'authenticated')::text, true);
   SELECT count(*) INTO v_count FROM public.company_operational_profiles WHERE company_id = v_comp_a;
-  ASSERT v_count = 0, 'TEST 15 FAILED: Suspended employee still read operational profile!';
-  RAISE NOTICE 'PASS 15: Suspended user lockout, anon denial & supervision cleanup on suspend verified';
+  ASSERT v_count = 0, 'TEST 15 FAILED: Revoked employee still read operational profile!';
+  RAISE NOTICE 'PASS 15: Suspended/revoked user lockout, anon denial & supervision cleanup verified';
 
   RAISE NOTICE 'ALL HARDENED PHASE-1 RLS TESTS PASSED.';
 END;

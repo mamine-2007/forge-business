@@ -6,8 +6,8 @@
 -- sessions AFTER applying migrations 20261227000001..20261227000003.
 --
 -- EXPECTED RESULT:
---   In EVERY scenario below, Session A succeeds (commits), Session B BLOCKS
---   on `forge_last_owner_guard:<company_id>` advisory lock until Session A
+--   In EVERY scenario below, Session A succeeds (COMMIT), Session B BLOCKS
+--   on `forge_last_owner_guard:<company_id>` advisory xact lock until Session A
 --   commits, and then Session B MUST FAIL with ERRCODE 23514
 --   ('cannot_remove_last_owner'). The company MUST always retain >= 1 active Owner.
 -- =============================================================================
@@ -48,6 +48,16 @@ $$;
 */
 
 -- -----------------------------------------------------------------------------
+-- HELPER: Restore both Owners to active 'owner' between scenarios (staging only)
+-- -----------------------------------------------------------------------------
+-- UPDATE public.company_memberships
+-- SET role_key = 'owner', membership_status = 'active'
+-- WHERE id IN (
+--   'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+--   'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+-- );
+
+-- -----------------------------------------------------------------------------
 -- SCENARIO 1: Concurrent Owner DEMOTION via public.update_member_role
 -- -----------------------------------------------------------------------------
 -- [SESSION A]
@@ -67,13 +77,13 @@ $$;
 -- [SESSION A]
 -- COMMIT;
 -- -> Immediately after Session A commits, Session B MUST RAISE:
---    ERROR:  cannot_remove_last_owner: una empresa debe conservar al menos un propietario activo.
+--    ERROR:  cannot_remove_last_owner (ERRCODE 23514)
 -- [SESSION B]
 -- ROLLBACK;
 
 -- -----------------------------------------------------------------------------
 -- SCENARIO 2: Concurrent Owner SUSPENSION vs DEMOTION
---   (Restore Owner Two first: as Owner One run update_member_role(v_mem_2, 'owner'))
+--   (Restore both Owners first using the HELPER above)
 -- -----------------------------------------------------------------------------
 -- [SESSION A]
 -- BEGIN;
@@ -96,24 +106,49 @@ $$;
 
 -- -----------------------------------------------------------------------------
 -- SCENARIO 3: Concurrent direct DELETE on company_memberships (trigger-level)
---   (Run as superuser/postgres to prove private.prevent_last_owner_loss trigger
---    serializes even outside RPCs!)
+--   (Restore both Owners first; run as superuser/postgres to prove
+--    private.prevent_last_owner_loss serializes even outside RPCs!)
 -- -----------------------------------------------------------------------------
 -- [SESSION A]
 -- BEGIN;
 -- DELETE FROM public.company_memberships WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 -- (HOLD!)
+
 -- [SESSION B]
 -- BEGIN;
 -- DELETE FROM public.company_memberships WHERE id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 -- -> MUST WAIT on advisory xact lock, then FAIL with ERRCODE 23514 after Session A commits!
+
 -- [SESSION A]
 -- COMMIT;
 -- [SESSION B]
 -- ROLLBACK;
 
 -- -----------------------------------------------------------------------------
--- VERIFY INVARIANT (after every scenario):
+-- SCENARIO 4: Concurrent REVOCATION + ROLE CHANGE on the two Owners
+--   (Restore both Owners first using the HELPER above)
+-- -----------------------------------------------------------------------------
+-- [SESSION A]
+-- BEGIN;
+-- SET LOCAL role = authenticated;
+-- SELECT set_config('request.jwt.claims', '{"sub":"11111111-1111-4111-8111-111111111111","role":"authenticated"}', true);
+-- SELECT public.set_membership_status('cccccccc-cccc-4ccc-8ccc-cccccccccccc', 'revoked');
+-- (HOLD!)
+
+-- [SESSION B] (run while Session A is still open)
+-- BEGIN;
+-- SET LOCAL role = authenticated;
+-- SELECT set_config('request.jwt.claims', '{"sub":"22222222-2222-4222-8222-222222222222","role":"authenticated"}', true);
+-- SELECT public.update_member_role('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'employee');
+-- -> MUST WAIT on advisory xact lock, then FAIL with ERRCODE 23514 after Session A commits!
+
+-- [SESSION A]
+-- COMMIT;
+-- [SESSION B]
+-- ROLLBACK;
+
+-- -----------------------------------------------------------------------------
+-- FINAL INVARIANT CHECK (run after EVERY scenario; MUST return >= 1):
 -- -----------------------------------------------------------------------------
 -- SELECT count(*) AS active_owners
 -- FROM public.company_memberships
@@ -124,17 +159,68 @@ $$;
 -- -> MUST be >= 1 in EVERY case!
 
 -- -----------------------------------------------------------------------------
--- STEP 99: Automated bash runner example (staging only!)
+-- REPRODUCIBLE BASH / PSQL RUNNER (staging only!)
 -- -----------------------------------------------------------------------------
+--   #!/usr/bin/env bash
+--   set -u
 --   export PGURL="postgresql://postgres:<PASS>@<STAGING_HOST>:5432/postgres"
---   # Launch Session A in background holding lock for 2s, Session B immediately after:
---   psql "$PGURL" -v ON_ERROR_STOP=1 -c "BEGIN; SET LOCAL role=authenticated; SELECT set_config('request.jwt.claims','{\"sub\":\"11111111-1111-4111-8111-111111111111\",\"role\":\"authenticated\"}',true); SELECT public.update_member_role('cccccccc-cccc-4ccc-8ccc-cccccccccccc','admin'); SELECT pg_sleep(2); COMMIT;" &
---   PID_A=$!
---   sleep 0.3
---   psql "$PGURL" -v ON_ERROR_STOP=1 -c "BEGIN; SET LOCAL role=authenticated; SELECT set_config('request.jwt.claims','{\"sub\":\"22222222-2222-4222-8222-222222222222\",\"role\":\"authenticated\"}',true); SELECT public.update_member_role('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb','admin'); COMMIT;" ; RC_B=$?
---   wait $PID_A; RC_A=$?
---   echo "RC_A=$RC_A (expected 0), RC_B=$RC_B (expected non-zero / 23514)"
+--   COMP="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+--   O1="11111111-1111-4111-8111-111111111111"
+--   O2="22222222-2222-4222-8222-222222222222"
+--   M1="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+--   M2="cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 --
--- Cleanup after testing:
+--   restore_owners() {
+--     psql "$PGURL" -v ON_ERROR_STOP=1 -c "
+--       INSERT INTO public.company_memberships (id, company_id, user_id, role_key, display_name, membership_status, approved_at)
+--       VALUES ('$M1','$COMP','$O1','owner','Owner One','active',now()),
+--              ('$M2','$COMP','$O2','owner','Owner Two','active',now())
+--       ON CONFLICT (id) DO UPDATE SET role_key='owner', membership_status='active', user_id=EXCLUDED.user_id;"
+--   }
+--
+--   check_invariant() {
+--     ACTIVE=$(psql "$PGURL" -tAc "SELECT count(*) FROM public.company_memberships WHERE company_id='$COMP' AND role_key='owner' AND membership_status='active' AND user_id IS NOT NULL;")
+--     echo "Invariant active_owners=$ACTIVE (expected >= 1)"
+--     [ "$ACTIVE" -ge 1 ] || exit 1
+--   }
+--
+--   run_race() {
+--     local name="$1" sql_a="$2" sql_b="$3"
+--     echo "=== $name ==="
+--     restore_owners
+--     psql "$PGURL" -v ON_ERROR_STOP=1 -c "$sql_a" &
+--     local pid_a=$!
+--     sleep 0.3
+--     psql "$PGURL" -v ON_ERROR_STOP=1 -c "$sql_b"
+--     local rc_b=$?
+--     wait "$pid_a"
+--     local rc_a=$?
+--     echo "RC_A=$rc_a (expected 0), RC_B=$rc_b (expected non-zero / ERRCODE 23514)"
+--     [ "$rc_a" -eq 0 ] && [ "$rc_b" -ne 0 ] || exit 1
+--     check_invariant
+--   }
+--
+--   run_race "Scenario 1: Simultaneous demotion" \
+--     "BEGIN; SET LOCAL role=authenticated; SELECT set_config('request.jwt.claims','{\"sub\":\"$O1\",\"role\":\"authenticated\"}',true); SELECT public.update_member_role('$M2','admin'); SELECT pg_sleep(2); COMMIT;" \
+--     "BEGIN; SET LOCAL role=authenticated; SELECT set_config('request.jwt.claims','{\"sub\":\"$O2\",\"role\":\"authenticated\"}',true); SELECT public.update_member_role('$M1','admin'); COMMIT;"
+--
+--   run_race "Scenario 2: Simultaneous suspension + demotion" \
+--     "BEGIN; SET LOCAL role=authenticated; SELECT set_config('request.jwt.claims','{\"sub\":\"$O1\",\"role\":\"authenticated\"}',true); SELECT public.set_membership_status('$M2','suspended'); SELECT pg_sleep(2); COMMIT;" \
+--     "BEGIN; SET LOCAL role=authenticated; SELECT set_config('request.jwt.claims','{\"sub\":\"$O2\",\"role\":\"authenticated\"}',true); SELECT public.update_member_role('$M1','employee'); COMMIT;"
+--
+--   run_race "Scenario 3: Simultaneous direct DELETE (trigger)" \
+--     "BEGIN; DELETE FROM public.company_memberships WHERE id='$M1'; SELECT pg_sleep(2); COMMIT;" \
+--     "BEGIN; DELETE FROM public.company_memberships WHERE id='$M2'; COMMIT;"
+--
+--   run_race "Scenario 4: Concurrent revocation + role change" \
+--     "BEGIN; SET LOCAL role=authenticated; SELECT set_config('request.jwt.claims','{\"sub\":\"$O1\",\"role\":\"authenticated\"}',true); SELECT public.set_membership_status('$M2','revoked'); SELECT pg_sleep(2); COMMIT;" \
+--     "BEGIN; SET LOCAL role=authenticated; SELECT set_config('request.jwt.claims','{\"sub\":\"$O2\",\"role\":\"authenticated\"}',true); SELECT public.update_member_role('$M1','employee'); COMMIT;"
+--
+-- -----------------------------------------------------------------------------
+-- SAFE CLEANUP (run after testing finishes):
+-- -----------------------------------------------------------------------------
 --   DELETE FROM public.companies WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
---   DELETE FROM auth.users WHERE id IN ('11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222');
+--   DELETE FROM auth.users WHERE id IN (
+--     '11111111-1111-4111-8111-111111111111',
+--     '22222222-2222-4222-8222-222222222222'
+--   );

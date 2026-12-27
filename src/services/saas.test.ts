@@ -119,4 +119,11 @@ test('translateSaasError detects missing schema and maps PostgreSQL security exc
   assert.match(translateSaasError({ message: 'invalid_status_transition' }), /transición/i);
   assert.match(translateSaasError({ message: 'invalid_display_name' }), /nombre/i);
   assert.match(translateSaasError({ message: 'forbidden_banking_info' }), /bancari/i);
+  assert.match(translateSaasError({ message: 'invalid_supervision_status' }), /activa/i);
+  assert.match(translateSaasError({ message: 'immutable_company_id' }), /otra empresa/i);
+  assert.match(translateSaasError({ message: 'invitation_not_revokable' }), /revocar/i);
+  assert.match(translateSaasError({ message: 'queue_full' }), /solicitudes pendientes/i);
+  assert.match(translateSaasError({ message: 'invalid_iban_length' }), /iban/i);
+  assert.match(translateSaasError({ message: 'invalid_prefix_length' }), /prefijos/i);
+  assert.match(translateSaasError({ message: 'cannot_modify_own_permissions' }), /propios permisos/i);
 });

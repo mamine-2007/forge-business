@@ -233,7 +233,7 @@ BEGIN
   IF jsonb_typeof(p_data) = 'object' THEN
     v_result := '{}'::jsonb;
     FOR v_key, v_val IN SELECT * FROM jsonb_each(p_data) LOOP
-      IF v_key ~* '(password|secret|token|hash|join_code|iban|billing_customer|hourly_cost|salary|compensation|price|cost|credit_card|cvv|api_key)' THEN
+      IF v_key ~* '(password|secret|token|hash|join_code|iban|billing_customer|hourly_cost|salary|compensation|price|cost|credit_card|cvv|api_key|ip_hash|ip_address|email_token)' THEN
         v_result := v_result || jsonb_build_object(v_key, '[REDACTED]');
       ELSE
         v_result := v_result || jsonb_build_object(v_key, private.redact_audit_json(v_val));
@@ -248,6 +248,40 @@ BEGIN
   ELSE
     RETURN p_data;
   END IF;
+END;
+$$;
+
+-- Best-effort proxy-header IP hash for defense-in-depth rate limiting (NEVER stores plaintext IP)
+CREATE OR REPLACE FUNCTION private.request_ip_hash()
+RETURNS TEXT
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_raw_headers TEXT;
+  v_headers     JSONB;
+  v_ip          TEXT;
+BEGIN
+  v_raw_headers := current_setting('request.headers', true);
+  IF v_raw_headers IS NULL OR trim(v_raw_headers) = '' THEN
+    RETURN NULL;
+  END IF;
+
+  v_headers := v_raw_headers::jsonb;
+  v_ip := nullif(trim(coalesce(v_headers ->> 'cf-connecting-ip', '')), '');
+  IF v_ip IS NULL THEN
+    v_ip := nullif(trim(split_part(coalesce(v_headers ->> 'x-forwarded-for', ''), ',', 1)), '');
+  END IF;
+
+  IF v_ip IS NULL OR char_length(v_ip) > 64 THEN
+    RETURN NULL;
+  END IF;
+
+  RETURN private.hash_token(v_ip);
+EXCEPTION WHEN OTHERS THEN
+  RETURN NULL;
 END;
 $$;
 
@@ -437,11 +471,16 @@ AS $$
       JOIN public.company_memberships mgr
         ON mgr.company_id = ms.company_id
        AND mgr.id = ms.manager_membership_id
+      JOIN public.company_memberships emp
+        ON emp.company_id = ms.company_id
+       AND emp.id = ms.employee_membership_id
       WHERE ms.company_id = p_company_id
         AND ms.employee_membership_id = p_target_membership_id
         AND mgr.user_id = auth.uid()
         AND mgr.role_key = 'manager'
         AND mgr.membership_status = 'active'
+        AND emp.role_key = 'employee'
+        AND emp.membership_status = 'active'
     );
 $$;
 
@@ -487,11 +526,11 @@ AS $$
 DECLARE
   v_name TEXT;
 BEGIN
-  v_name := coalesce(
+  v_name := left(coalesce(
     nullif(trim(NEW.raw_user_meta_data ->> 'full_name'), ''),
-    split_part(coalesce(NEW.email, ''), '@', 1),
+    nullif(split_part(coalesce(NEW.email, ''), '@', 1), ''),
     'Usuario'
-  );
+  ), 120);
 
   INSERT INTO public.profiles (id, full_name, email, initials)
   VALUES (NEW.id, v_name, coalesce(NEW.email, ''), private.make_initials(v_name))
@@ -517,8 +556,15 @@ AS $$
 DECLARE
   v_remaining_owners INT;
 BEGIN
+  -- Prevent moving any membership across tenants
+  IF TG_OP = 'UPDATE' AND NEW.company_id <> OLD.company_id THEN
+    RAISE EXCEPTION 'immutable_company_id: no está permitido mover una membresía a otra empresa.'
+      USING ERRCODE = '42501';
+  END IF;
+
   IF OLD.role_key = 'owner' AND OLD.membership_status = 'active' THEN
     IF TG_OP = 'DELETE'
+       OR NEW.company_id <> OLD.company_id
        OR NEW.role_key <> 'owner'
        OR NEW.membership_status <> 'active'
        OR NEW.user_id IS NULL THEN
@@ -574,8 +620,53 @@ $$;
 
 DROP TRIGGER IF EXISTS trg_validate_profile_active_company ON public.profiles;
 CREATE TRIGGER trg_validate_profile_active_company
-  BEFORE UPDATE OF active_company_id ON public.profiles
+  BEFORE INSERT OR UPDATE OF active_company_id ON public.profiles
   FOR EACH ROW EXECUTE FUNCTION private.validate_profile_active_company();
+
+-- Enforce active company + active manager/employee integrity on member_supervision
+CREATE OR REPLACE FUNCTION private.validate_member_supervision()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_mgr public.company_memberships%ROWTYPE;
+  v_emp public.company_memberships%ROWTYPE;
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM public.companies WHERE id = NEW.company_id AND is_active = true) THEN
+    RAISE EXCEPTION 'company_inactive' USING ERRCODE = '22023';
+  END IF;
+
+  SELECT * INTO v_mgr
+  FROM public.company_memberships
+  WHERE company_id = NEW.company_id AND id = NEW.manager_membership_id;
+
+  SELECT * INTO v_emp
+  FROM public.company_memberships
+  WHERE company_id = NEW.company_id AND id = NEW.employee_membership_id;
+
+  IF v_mgr.id IS NULL OR v_emp.id IS NULL THEN
+    RAISE EXCEPTION 'membership_not_found' USING ERRCODE = 'P0002';
+  END IF;
+
+  IF v_mgr.role_key <> 'manager' OR v_emp.role_key <> 'employee' THEN
+    RAISE EXCEPTION 'invalid_supervision_roles' USING ERRCODE = '22023';
+  END IF;
+
+  IF v_mgr.membership_status <> 'active' OR v_emp.membership_status <> 'active' THEN
+    RAISE EXCEPTION 'invalid_supervision_status: la supervisión solo permite encargado y trabajador activos.'
+      USING ERRCODE = '22023';
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_validate_member_supervision ON public.member_supervision;
+CREATE TRIGGER trg_validate_member_supervision
+  BEFORE INSERT OR UPDATE ON public.member_supervision
+  FOR EACH ROW EXECUTE FUNCTION private.validate_member_supervision();
 
 -- Defense-in-depth immutability trigger on audit_logs
 CREATE OR REPLACE FUNCTION private.prevent_audit_log_mutation()
@@ -598,6 +689,13 @@ DROP TRIGGER IF EXISTS trg_prevent_audit_log_truncate ON public.audit_logs;
 CREATE TRIGGER trg_prevent_audit_log_truncate
   BEFORE TRUNCATE ON public.audit_logs
   FOR EACH STATEMENT EXECUTE FUNCTION private.prevent_audit_log_mutation();
+
+-- Ensure trigger functions created above are also revoked from PUBLIC/anon/authenticated
+REVOKE ALL ON FUNCTION private.handle_new_auth_user() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION private.prevent_last_owner_loss() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION private.validate_profile_active_company() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION private.validate_member_supervision() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION private.prevent_audit_log_mutation() FROM PUBLIC, anon, authenticated;
 
 -- -----------------------------------------------------------------------------
 -- 5. Enable & Force Row Level Security on ALL Phase 1 tables
@@ -735,13 +833,17 @@ CREATE POLICY supervision_select_scoped
   ON public.member_supervision FOR SELECT TO authenticated
   USING (
     private.has_permission(company_id, 'team.read_all')
-    OR EXISTS (
-      SELECT 1
-      FROM public.company_memberships mgr
-      WHERE mgr.company_id = member_supervision.company_id
-        AND mgr.id = member_supervision.manager_membership_id
-        AND mgr.user_id = auth.uid()
-        AND mgr.membership_status = 'active'
+    OR (
+      private.is_company_member(company_id)
+      AND EXISTS (
+        SELECT 1
+        FROM public.company_memberships mgr
+        WHERE mgr.company_id = member_supervision.company_id
+          AND mgr.id = member_supervision.manager_membership_id
+          AND mgr.user_id = auth.uid()
+          AND mgr.role_key = 'manager'
+          AND mgr.membership_status = 'active'
+      )
     )
   );
 
@@ -806,8 +908,12 @@ BEGIN
     RAISE EXCEPTION 'invalid_company_name' USING ERRCODE = '22023';
   END IF;
 
-  IF p_default_vat IS NOT NULL AND (p_default_vat < 0 OR p_default_vat > 100) THEN
+  IF p_default_vat IS NOT NULL AND (p_default_vat = 'NaN'::numeric OR NOT (p_default_vat >= 0 AND p_default_vat <= 100)) THEN
     RAISE EXCEPTION 'invalid_vat_rate' USING ERRCODE = '22023';
+  END IF;
+
+  IF p_iban IS NOT NULL AND char_length(trim(p_iban)) > 64 THEN
+    RAISE EXCEPTION 'invalid_iban_length' USING ERRCODE = '22023';
   END IF;
 
   IF trim(coalesce(p_email, '')) <> '' AND lower(trim(p_email)) !~* '^[^@\s]+@[^@\s]+\.[^@\s]+$' THEN
@@ -1034,8 +1140,20 @@ BEGIN
     RAISE EXCEPTION 'invalid_company_name' USING ERRCODE = '22023';
   END IF;
 
-  IF p_default_vat IS NOT NULL AND (p_default_vat < 0 OR p_default_vat > 100) THEN
+  IF p_default_vat IS NOT NULL AND (p_default_vat = 'NaN'::numeric OR NOT (p_default_vat >= 0 AND p_default_vat <= 100)) THEN
     RAISE EXCEPTION 'invalid_vat_rate' USING ERRCODE = '22023';
+  END IF;
+
+  IF p_iban IS NOT NULL AND char_length(trim(p_iban)) > 64 THEN
+    RAISE EXCEPTION 'invalid_iban_length' USING ERRCODE = '22023';
+  END IF;
+
+  IF p_estimate_prefix IS NOT NULL AND char_length(trim(p_estimate_prefix)) NOT BETWEEN 1 AND 12 THEN
+    RAISE EXCEPTION 'invalid_prefix_length' USING ERRCODE = '22023';
+  END IF;
+
+  IF p_invoice_prefix IS NOT NULL AND char_length(trim(p_invoice_prefix)) NOT BETWEEN 1 AND 12 THEN
+    RAISE EXCEPTION 'invalid_prefix_length' USING ERRCODE = '22023';
   END IF;
 
   v_next_mail := trim(coalesce(p_email, v_old.email));
@@ -1123,6 +1241,10 @@ BEGIN
     RAISE EXCEPTION 'forbidden_team_manage' USING ERRCODE = '42501';
   END IF;
 
+  IF NOT EXISTS (SELECT 1 FROM public.companies WHERE id = p_company_id AND is_active = true) THEN
+    RAISE EXCEPTION 'company_inactive' USING ERRCODE = '22023';
+  END IF;
+
   SELECT * INTO v_mgr FROM public.company_memberships
   WHERE company_id = p_company_id AND id = p_manager_membership_id;
   SELECT * INTO v_emp FROM public.company_memberships
@@ -1137,6 +1259,10 @@ BEGIN
   END IF;
 
   IF p_assigned THEN
+    IF v_mgr.membership_status <> 'active' OR v_emp.membership_status <> 'active' THEN
+      RAISE EXCEPTION 'invalid_supervision_status: la supervisión solo permite encargado y trabajador activos.'
+        USING ERRCODE = '22023';
+    END IF;
     INSERT INTO public.member_supervision (company_id, manager_membership_id, employee_membership_id, assigned_by)
     VALUES (p_company_id, p_manager_membership_id, p_employee_membership_id, auth.uid())
     ON CONFLICT DO NOTHING;
@@ -1188,6 +1314,10 @@ BEGIN
     RAISE EXCEPTION 'forbidden_team_manage' USING ERRCODE = '42501';
   END IF;
 
+  IF NOT EXISTS (SELECT 1 FROM public.companies WHERE id = p_company_id AND is_active = true) THEN
+    RAISE EXCEPTION 'company_inactive' USING ERRCODE = '22023';
+  END IF;
+
   IF char_length(v_clean_name) < 2 OR char_length(v_clean_name) > 120 THEN
     RAISE EXCEPTION 'invalid_display_name' USING ERRCODE = '22023';
   END IF;
@@ -1212,7 +1342,7 @@ BEGIN
     IF NOT private.has_permission_internal(p_company_id, 'team.compensation.manage', auth.uid()) THEN
       RAISE EXCEPTION 'forbidden_compensation_manage' USING ERRCODE = '42501';
     END IF;
-    IF p_hourly_cost < 0 OR p_hourly_cost > 100000 THEN
+    IF p_hourly_cost = 'NaN'::numeric OR NOT (p_hourly_cost >= 0 AND p_hourly_cost <= 100000) THEN
       RAISE EXCEPTION 'invalid_compensation_amount' USING ERRCODE = '22023';
     END IF;
   END IF;
@@ -1471,6 +1601,10 @@ DECLARE
   v_inv        public.employee_invitations%ROWTYPE;
   v_actor_role TEXT;
 BEGIN
+  IF p_invitation_id IS NULL THEN
+    RAISE EXCEPTION 'invalid_invitation_id' USING ERRCODE = '22023';
+  END IF;
+
   SELECT * INTO v_inv FROM public.employee_invitations WHERE id = p_invitation_id;
   IF v_inv.id IS NULL THEN
     RAISE EXCEPTION 'invitation_not_found' USING ERRCODE = 'P0002';
@@ -1488,6 +1622,10 @@ BEGIN
   UPDATE public.employee_invitations
   SET status = 'revoked', reviewed_by = auth.uid(), reviewed_at = now()
   WHERE id = v_inv.id AND status IN ('pending', 'requested');
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'invitation_not_revokable' USING ERRCODE = '22023';
+  END IF;
 
   PERFORM private.write_audit_log(
     v_inv.company_id,
@@ -1509,9 +1647,12 @@ SET search_path = ''
 AS $$
 DECLARE
   v_user_id          UUID := auth.uid();
+  v_ip_hash          TEXT := private.request_ip_hash();
   v_burst_failures   INT;
   v_recent_failures  INT;
   v_daily_failures   INT;
+  v_ip_15m_failures  INT := 0;
+  v_ip_24h_failures  INT := 0;
   v_auth_email       TEXT;
   v_email_confirmed  BOOLEAN := false;
   v_token_clean      TEXT := lower(trim(coalesce(p_raw_token, '')));
@@ -1525,9 +1666,15 @@ BEGIN
     RAISE EXCEPTION 'unauthenticated' USING ERRCODE = '42501';
   END IF;
 
+  -- Deterministic lock order: user lock -> IP-hash lock
   PERFORM pg_advisory_xact_lock(
     hashtextextended('forge_join_attempt:' || v_user_id::text, 0)
   );
+  IF v_ip_hash IS NOT NULL THEN
+    PERFORM pg_advisory_xact_lock(
+      hashtextextended('forge_join_ip:' || v_ip_hash, 0)
+    );
+  END IF;
 
   SELECT count(*) INTO v_burst_failures
   FROM private.join_code_attempts
@@ -1547,7 +1694,25 @@ BEGIN
     AND succeeded = false
     AND attempted_at > now() - interval '24 hours';
 
-  IF v_burst_failures >= 3 OR v_recent_failures >= 5 OR v_daily_failures >= 15 THEN
+  IF v_ip_hash IS NOT NULL THEN
+    SELECT count(*) INTO v_ip_15m_failures
+    FROM private.join_code_attempts
+    WHERE ip_hash = v_ip_hash
+      AND succeeded = false
+      AND attempted_at > now() - interval '15 minutes';
+
+    SELECT count(*) INTO v_ip_24h_failures
+    FROM private.join_code_attempts
+    WHERE ip_hash = v_ip_hash
+      AND succeeded = false
+      AND attempted_at > now() - interval '24 hours';
+  END IF;
+
+  IF v_burst_failures >= 3
+     OR v_recent_failures >= 5
+     OR v_daily_failures >= 15
+     OR v_ip_15m_failures >= 10
+     OR v_ip_24h_failures >= 30 THEN
     RETURN jsonb_build_object(
       'ok', false,
       'status', 'rate_limited',
@@ -1569,7 +1734,8 @@ BEGIN
   END IF;
 
   IF v_token_clean !~ '^[a-f0-9]{64}$' THEN
-    INSERT INTO private.join_code_attempts (user_id, succeeded) VALUES (v_user_id, false);
+    INSERT INTO private.join_code_attempts (user_id, ip_hash, succeeded)
+    VALUES (v_user_id, v_ip_hash, false);
     RETURN jsonb_build_object(
       'ok', false,
       'status', 'invalid_or_expired',
@@ -1585,7 +1751,8 @@ BEGIN
   FOR UPDATE;
 
   IF v_inv.id IS NULL THEN
-    INSERT INTO private.join_code_attempts (user_id, succeeded) VALUES (v_user_id, false);
+    INSERT INTO private.join_code_attempts (user_id, ip_hash, succeeded)
+    VALUES (v_user_id, v_ip_hash, false);
     RETURN jsonb_build_object(
       'ok', false,
       'status', 'invalid_or_expired',
@@ -1603,7 +1770,8 @@ BEGIN
   END IF;
 
   IF v_inv.role_key = 'owner' OR lower(coalesce(v_inv.email, '')) <> v_auth_email THEN
-    INSERT INTO private.join_code_attempts (user_id, company_id, succeeded) VALUES (v_user_id, v_inv.company_id, false);
+    INSERT INTO private.join_code_attempts (user_id, company_id, ip_hash, succeeded)
+    VALUES (v_user_id, v_inv.company_id, v_ip_hash, false);
     RETURN jsonb_build_object(
       'ok', false,
       'status', 'invitation_email_mismatch',
@@ -1692,8 +1860,8 @@ BEGIN
     reviewed_at   = now()
   WHERE id = v_inv.id;
 
-  INSERT INTO private.join_code_attempts (user_id, company_id, succeeded)
-  VALUES (v_user_id, v_inv.company_id, true);
+  INSERT INTO private.join_code_attempts (user_id, company_id, ip_hash, succeeded)
+  VALUES (v_user_id, v_inv.company_id, v_ip_hash, true);
 
   PERFORM private.write_audit_log(
     v_inv.company_id,
@@ -1726,9 +1894,12 @@ SET search_path = ''
 AS $$
 DECLARE
   v_user_id          UUID := auth.uid();
+  v_ip_hash          TEXT := private.request_ip_hash();
   v_burst_failures   INT;
   v_recent_failures  INT;
   v_daily_failures   INT;
+  v_ip_15m_failures  INT := 0;
+  v_ip_24h_failures  INT := 0;
   v_normalized       TEXT;
   v_code_hash        TEXT;
   v_company          public.companies%ROWTYPE;
@@ -1740,15 +1911,21 @@ DECLARE
   v_inv              public.employee_invitations%ROWTYPE;
   v_open_inv_id      UUID;
   v_pending_count    INT;
+  v_pending_hour     INT;
 BEGIN
   IF v_user_id IS NULL THEN
     RAISE EXCEPTION 'unauthenticated' USING ERRCODE = '42501';
   END IF;
 
-  -- Serialize concurrent join-code attempts per user
+  -- Deterministic lock order: user lock -> IP-hash lock
   PERFORM pg_advisory_xact_lock(
     hashtextextended('forge_join_attempt:' || v_user_id::text, 0)
   );
+  IF v_ip_hash IS NOT NULL THEN
+    PERFORM pg_advisory_xact_lock(
+      hashtextextended('forge_join_ip:' || v_ip_hash, 0)
+    );
+  END IF;
 
   SELECT count(*) INTO v_burst_failures
   FROM private.join_code_attempts
@@ -1768,7 +1945,25 @@ BEGIN
     AND succeeded = false
     AND attempted_at > now() - interval '24 hours';
 
-  IF v_burst_failures >= 3 OR v_recent_failures >= 5 OR v_daily_failures >= 15 THEN
+  IF v_ip_hash IS NOT NULL THEN
+    SELECT count(*) INTO v_ip_15m_failures
+    FROM private.join_code_attempts
+    WHERE ip_hash = v_ip_hash
+      AND succeeded = false
+      AND attempted_at > now() - interval '15 minutes';
+
+    SELECT count(*) INTO v_ip_24h_failures
+    FROM private.join_code_attempts
+    WHERE ip_hash = v_ip_hash
+      AND succeeded = false
+      AND attempted_at > now() - interval '24 hours';
+  END IF;
+
+  IF v_burst_failures >= 3
+     OR v_recent_failures >= 5
+     OR v_daily_failures >= 15
+     OR v_ip_15m_failures >= 10
+     OR v_ip_24h_failures >= 30 THEN
     RETURN jsonb_build_object(
       'ok', false,
       'status', 'rate_limited',
@@ -1778,7 +1973,8 @@ BEGIN
 
   v_normalized := upper(regexp_replace(trim(coalesce(p_raw_code, '')), '\s+', '', 'g'));
   IF v_normalized !~ '^FRG-[A-F0-9]{8}-[A-F0-9]{8}-[A-F0-9]{8}-[A-F0-9]{8}$' THEN
-    INSERT INTO private.join_code_attempts (user_id, succeeded) VALUES (v_user_id, false);
+    INSERT INTO private.join_code_attempts (user_id, ip_hash, succeeded)
+    VALUES (v_user_id, v_ip_hash, false);
     RETURN jsonb_build_object(
       'ok', false,
       'status', 'invalid_or_expired',
@@ -1788,16 +1984,19 @@ BEGIN
 
   v_code_hash := private.hash_token(v_normalized);
 
+  -- Expiration is MANDATORY (NULL expiration is strictly rejected)
   SELECT * INTO v_company
   FROM public.companies c
   WHERE c.worker_join_code_hash = v_code_hash
     AND c.worker_join_code_enabled = true
     AND c.is_active = true
-    AND (c.worker_join_code_expires_at IS NULL OR c.worker_join_code_expires_at > now())
+    AND c.worker_join_code_expires_at IS NOT NULL
+    AND c.worker_join_code_expires_at > now()
   LIMIT 1;
 
   IF v_company.id IS NULL THEN
-    INSERT INTO private.join_code_attempts (user_id, succeeded) VALUES (v_user_id, false);
+    INSERT INTO private.join_code_attempts (user_id, ip_hash, succeeded)
+    VALUES (v_user_id, v_ip_hash, false);
     RETURN jsonb_build_object(
       'ok', false,
       'status', 'invalid_or_expired',
@@ -1812,7 +2011,8 @@ BEGIN
   LIMIT 1;
 
   IF v_existing.id IS NOT NULL THEN
-    INSERT INTO private.join_code_attempts (user_id, company_id, succeeded) VALUES (v_user_id, v_company.id, true);
+    INSERT INTO private.join_code_attempts (user_id, company_id, ip_hash, succeeded)
+    VALUES (v_user_id, v_company.id, v_ip_hash, true);
     RETURN jsonb_build_object(
       'ok', true,
       'status', v_existing.membership_status,
@@ -1822,12 +2022,18 @@ BEGIN
     );
   END IF;
 
-  -- Guard against queue flooding on a company
+  -- Guard against queue flooding on a company (100 total pending OR 20/hour burst)
   SELECT count(*) INTO v_pending_count
   FROM public.company_memberships
   WHERE company_id = v_company.id AND membership_status = 'pending';
 
-  IF v_pending_count >= 100 THEN
+  SELECT count(*) INTO v_pending_hour
+  FROM public.company_memberships
+  WHERE company_id = v_company.id
+    AND membership_status = 'pending'
+    AND created_at > now() - interval '1 hour';
+
+  IF v_pending_count >= 100 OR v_pending_hour >= 20 THEN
     RETURN jsonb_build_object(
       'ok', false,
       'status', 'queue_full',
@@ -1912,8 +2118,8 @@ BEGIN
     RETURNING * INTO v_inv;
   END IF;
 
-  INSERT INTO private.join_code_attempts (user_id, company_id, succeeded)
-  VALUES (v_user_id, v_company.id, true);
+  INSERT INTO private.join_code_attempts (user_id, company_id, ip_hash, succeeded)
+  VALUES (v_user_id, v_company.id, v_ip_hash, true);
 
   PERFORM private.write_audit_log(
     v_company.id,
@@ -2117,9 +2323,11 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 DECLARE
-  v_target public.company_memberships%ROWTYPE;
-  v_key    TEXT;
-  v_val    JSONB;
+  v_actor      UUID := auth.uid();
+  v_company_id UUID;
+  v_target     public.company_memberships%ROWTYPE;
+  v_key        TEXT;
+  v_val        JSONB;
 BEGIN
   IF p_membership_id IS NULL THEN
     RAISE EXCEPTION 'invalid_membership_id' USING ERRCODE = '22023';
@@ -2129,17 +2337,37 @@ BEGIN
     RAISE EXCEPTION 'invalid_overrides_json' USING ERRCODE = '22023';
   END IF;
 
+  SELECT company_id INTO v_company_id FROM public.company_memberships WHERE id = p_membership_id;
+  IF v_company_id IS NULL THEN
+    RAISE EXCEPTION 'membership_not_found' USING ERRCODE = 'P0002';
+  END IF;
+
+  -- Deterministic lock order: advisory xact lock -> company row -> membership row
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended('forge_last_owner_guard:' || v_company_id::text, 0)
+  );
+  PERFORM 1 FROM public.companies WHERE id = v_company_id FOR UPDATE;
   SELECT * INTO v_target FROM public.company_memberships WHERE id = p_membership_id FOR UPDATE;
+
   IF v_target.id IS NULL THEN
     RAISE EXCEPTION 'membership_not_found' USING ERRCODE = 'P0002';
   END IF;
 
-  IF NOT private.has_permission_internal(v_target.company_id, 'team.permissions.manage', auth.uid()) THEN
+  IF NOT private.has_permission_internal(v_target.company_id, 'team.permissions.manage', v_actor) THEN
     RAISE EXCEPTION 'forbidden_permissions_manage' USING ERRCODE = '42501';
+  END IF;
+
+  IF v_target.user_id = v_actor THEN
+    RAISE EXCEPTION 'cannot_modify_own_permissions' USING ERRCODE = '42501';
   END IF;
 
   IF v_target.role_key = 'owner' THEN
     RAISE EXCEPTION 'cannot_override_owner_permissions' USING ERRCODE = '42501';
+  END IF;
+
+  IF v_target.membership_status = 'revoked' THEN
+    RAISE EXCEPTION 'invalid_status_transition: no se pueden editar permisos de una membresía revocada.'
+      USING ERRCODE = '22023';
   END IF;
 
   -- Validate every override entry strictly against catalog & explicit allowlist
@@ -2279,13 +2507,18 @@ BEGIN
     RAISE EXCEPTION 'invalid_membership_id' USING ERRCODE = '22023';
   END IF;
 
-  IF p_hourly_cost IS NULL OR p_hourly_cost < 0 OR p_hourly_cost > 100000 THEN
+  IF p_hourly_cost IS NULL OR p_hourly_cost = 'NaN'::numeric OR NOT (p_hourly_cost >= 0 AND p_hourly_cost <= 100000) THEN
     RAISE EXCEPTION 'invalid_compensation_amount' USING ERRCODE = '22023';
   END IF;
 
   SELECT * INTO v_target FROM public.company_memberships WHERE id = p_membership_id;
   IF v_target.id IS NULL THEN
     RAISE EXCEPTION 'membership_not_found' USING ERRCODE = 'P0002';
+  END IF;
+
+  IF v_target.membership_status = 'revoked' THEN
+    RAISE EXCEPTION 'invalid_status_transition: no se puede editar la compensación de una membresía revocada.'
+      USING ERRCODE = '22023';
   END IF;
 
   IF NOT EXISTS (SELECT 1 FROM public.companies WHERE id = v_target.company_id AND is_active = true) THEN

@@ -119,7 +119,10 @@ CREATE TABLE IF NOT EXISTS public.companies (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
 
   CONSTRAINT chk_companies_join_code_hash_when_enabled
-    CHECK (NOT worker_join_code_enabled OR worker_join_code_hash IS NOT NULL)
+    CHECK (
+      NOT worker_join_code_enabled
+      OR (worker_join_code_hash IS NOT NULL AND worker_join_code_expires_at IS NOT NULL)
+    )
 );
 
 CREATE INDEX IF NOT EXISTS idx_companies_is_active
@@ -430,9 +433,33 @@ CREATE TABLE IF NOT EXISTS private.join_code_attempts (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
   company_id UUID REFERENCES public.companies(id) ON DELETE SET NULL,
+  -- SHA-256 hash of caller IP from trusted proxy headers (NEVER plaintext IP)
+  ip_hash TEXT CHECK (ip_hash IS NULL OR length(ip_hash) = 64),
   succeeded BOOLEAN NOT NULL DEFAULT false,
   attempted_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Ensure column & check constraint exist when re-running migration against an earlier Phase 1 draft
+ALTER TABLE private.join_code_attempts
+  ADD COLUMN IF NOT EXISTS ip_hash TEXT;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint c
+    JOIN pg_class t ON t.oid = c.conrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    WHERE n.nspname = 'private'
+      AND t.relname = 'join_code_attempts'
+      AND c.conname = 'chk_join_code_attempts_ip_hash'
+  ) THEN
+    ALTER TABLE private.join_code_attempts
+      ADD CONSTRAINT chk_join_code_attempts_ip_hash
+      CHECK (ip_hash IS NULL OR length(ip_hash) = 64);
+  END IF;
+END;
+$$;
 
 CREATE INDEX IF NOT EXISTS idx_join_code_attempts_user_time
   ON private.join_code_attempts (user_id, attempted_at DESC);
@@ -440,6 +467,14 @@ CREATE INDEX IF NOT EXISTS idx_join_code_attempts_user_time
 CREATE INDEX IF NOT EXISTS idx_join_code_attempts_user_fail_time
   ON private.join_code_attempts (user_id, attempted_at DESC)
   WHERE succeeded = false;
+
+CREATE INDEX IF NOT EXISTS idx_join_code_attempts_ip_fail_time
+  ON private.join_code_attempts (ip_hash, attempted_at DESC)
+  WHERE succeeded = false AND ip_hash IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_join_code_attempts_company_time
+  ON private.join_code_attempts (company_id, attempted_at DESC)
+  WHERE company_id IS NOT NULL;
 
 -- -----------------------------------------------------------------------------
 -- 7. Audit Logs (immutable append-only via RPCs)

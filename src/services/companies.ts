@@ -153,8 +153,16 @@ export async function createCompanyWithOwner(
 ): Promise<ServiceResult<{ companyId: string; membershipId: string; name: string }>> {
   if (!supabase) return { ok: false, error: 'Supabase no está configurado.' };
   const cleanName = input.name.trim();
-  if (cleanName.length < 2) {
-    return { ok: false, error: 'El nombre de la empresa debe tener al menos 2 caracteres.' };
+  if (cleanName.length < 2 || cleanName.length > 160) {
+    return { ok: false, error: 'El nombre de la empresa debe tener entre 2 y 160 caracteres.' };
+  }
+  const cleanVat = input.defaultVat ?? 21;
+  if (!Number.isFinite(cleanVat) || cleanVat < 0 || cleanVat > 100) {
+    return { ok: false, error: 'El porcentaje de IVA debe estar entre 0 y 100.' };
+  }
+  const cleanIban = (input.iban ?? '').trim();
+  if (cleanIban.length > 64) {
+    return { ok: false, error: 'El IBAN no puede superar los 64 caracteres.' };
   }
 
   const { data, error } = await supabase.rpc('create_company_with_owner', {
@@ -165,8 +173,8 @@ export async function createCompanyWithOwner(
     p_city: (input.city ?? '').trim(),
     p_phone: (input.phone ?? '').trim(),
     p_email: (input.email ?? '').trim(),
-    p_iban: (input.iban ?? '').trim(),
-    p_default_vat: input.defaultVat ?? 21,
+    p_iban: cleanIban,
+    p_default_vat: cleanVat,
     p_branch_label: (input.branchLabel ?? 'Sede Central').trim(),
   });
 
@@ -280,20 +288,37 @@ export async function updateCompanySettings(
   }
 ): Promise<ServiceResult<void>> {
   if (!supabase) return { ok: false, error: 'Supabase no está configurado.' };
+  const cleanName = input.name.trim();
+  if (cleanName.length < 2 || cleanName.length > 160) {
+    return { ok: false, error: 'El nombre de la empresa debe tener entre 2 y 160 caracteres.' };
+  }
+  if (!Number.isFinite(input.defaultVat) || input.defaultVat < 0 || input.defaultVat > 100) {
+    return { ok: false, error: 'El porcentaje de IVA debe estar entre 0 y 100.' };
+  }
+  const cleanIban = input.iban !== undefined ? input.iban.trim() : null;
+  if (cleanIban !== null && cleanIban.length > 64) {
+    return { ok: false, error: 'El IBAN no puede superar los 64 caracteres.' };
+  }
+  const cleanEstPrefix = input.estimatePrefix.trim() || 'PRE';
+  const cleanInvPrefix = input.invoicePrefix.trim() || 'FAC';
+  if (cleanEstPrefix.length > 12 || cleanInvPrefix.length > 12) {
+    return { ok: false, error: 'Los prefijos deben tener entre 1 y 12 caracteres.' };
+  }
+
   const { error } = await supabase.rpc('update_company_settings', {
     p_company_id: companyId,
-    p_name: input.name.trim(),
+    p_name: cleanName,
     p_legal_name: input.legalName.trim(),
     p_tax_id: input.taxId.trim(),
     p_address: input.address.trim(),
     p_city: input.city.trim(),
     p_phone: input.phone.trim(),
     p_email: input.email.trim(),
-    p_iban: input.iban !== undefined ? input.iban.trim() : null,
+    p_iban: cleanIban,
     p_default_vat: input.defaultVat,
     p_branch_label: input.branchLabel.trim(),
-    p_estimate_prefix: input.estimatePrefix.trim() || 'PRE',
-    p_invoice_prefix: input.invoicePrefix.trim() || 'FAC',
+    p_estimate_prefix: cleanEstPrefix,
+    p_invoice_prefix: cleanInvPrefix,
   });
   if (error) {
     return {
