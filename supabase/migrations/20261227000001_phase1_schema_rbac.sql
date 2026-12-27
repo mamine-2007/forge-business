@@ -324,4 +324,29 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_entity
 CREATE INDEX IF NOT EXISTS idx_audit_logs_actor
   ON public.audit_logs (actor_user_id, created_at DESC);
 
+-- -----------------------------------------------------------------------------
+-- 8. Worker Join Code Rate-Limiting State (internal RPC-only; zero client access)
+-- -----------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS public.join_code_attempts (
+  user_id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  failed_attempts INT NOT NULL DEFAULT 0 CHECK (failed_attempts >= 0),
+  window_started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  locked_until TIMESTAMPTZ,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_join_code_attempts_locked_until
+  ON public.join_code_attempts (locked_until)
+  WHERE locked_until IS NOT NULL;
+
+DROP TRIGGER IF EXISTS trg_join_code_attempts_updated_at ON public.join_code_attempts;
+CREATE TRIGGER trg_join_code_attempts_updated_at
+  BEFORE UPDATE ON public.join_code_attempts
+  FOR EACH ROW
+  EXECUTE FUNCTION private.set_updated_at();
+
+REVOKE ALL ON TABLE public.join_code_attempts FROM PUBLIC, anon, authenticated;
+REVOKE TRUNCATE ON TABLE public.join_code_attempts FROM PUBLIC, anon, authenticated;
+
 COMMIT;

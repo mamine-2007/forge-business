@@ -403,6 +403,24 @@ BEGIN
       )
   ), 'Data integrity violation: found active company without an active owner';
 
+  -- 6. Hardened Phase 1 controls: join_code_attempts FORCE RLS & owner-only company.banking.read
+  ASSERT EXISTS (
+    SELECT 1
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relname = 'join_code_attempts'
+      AND c.relrowsecurity IS TRUE
+      AND c.relforcerowsecurity IS TRUE
+  ), 'public.join_code_attempts missing ENABLE/FORCE ROW LEVEL SECURITY';
+
+  ASSERT NOT EXISTS (
+    SELECT 1
+    FROM public.role_permissions rp
+    WHERE rp.role_key = 'admin'
+      AND rp.permission_key = 'company.banking.read'
+  ), 'admin role must NOT hold company.banking.read';
+
   RAISE NOTICE 'PASS STRUCTURAL CONCURRENCY CHECKS. Run Section C against STAGING_DB_URL before approving Phase 1.';
 END;
 $$;

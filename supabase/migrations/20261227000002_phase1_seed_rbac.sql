@@ -85,11 +85,11 @@ DELETE FROM public.role_permissions;
 INSERT INTO public.role_permissions (role_key, permission_key)
 SELECT 'owner', p.key FROM public.permissions p;
 
--- ADMIN: broad company management, WITHOUT billing ownership or owner role management
+-- ADMIN: broad company management, WITHOUT billing ownership, permission overrides, or banking read
 INSERT INTO public.role_permissions (role_key, permission_key)
 SELECT 'admin', p.key
 FROM public.permissions p
-WHERE p.key NOT IN ('company.billing.manage', 'team.permissions.manage');
+WHERE p.key NOT IN ('company.billing.manage', 'team.permissions.manage', 'company.banking.read');
 
 -- MANAGER: operational project/team management, ZERO financial / billing / banking / invoice / quote / cost permissions
 INSERT INTO public.role_permissions (role_key, permission_key)

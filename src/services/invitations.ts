@@ -14,7 +14,7 @@ export function normalizeJoinCode(rawCode: string): string {
 
 export function isValidJoinCodeFormat(rawCode: string): boolean {
   const clean = normalizeJoinCode(rawCode);
-  return /^FRG-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(clean);
+  return /^FRG-(?:[A-Z0-9]{8}-[A-Z0-9]{8}-[A-Z0-9]{8}|[A-Z0-9]{4}-[A-Z0-9]{4})$/.test(clean);
 }
 
 function mapInvitation(row: Record<string, unknown>): SaasInvitation {
@@ -144,7 +144,7 @@ export async function submitJoinCodeRequest(
   if (!supabase) return { ok: false, error: 'Supabase no está configurado.' };
   const clean = normalizeJoinCode(rawCode);
   if (!isValidJoinCodeFormat(clean)) {
-    return { ok: false, error: 'El formato del código debe ser FRG-XXXX-XXXX.' };
+    return { ok: false, error: 'El formato del código debe ser FRG-XXXXXXXX-XXXXXXXX-XXXXXXXX.' };
   }
   const { data, error } = await supabase.rpc('submit_join_code_request', {
     p_raw_code: clean,
@@ -157,6 +157,12 @@ export async function submitJoinCodeRequest(
     };
   }
   const res = (data ?? {}) as Record<string, unknown>;
+  if (res.ok === false) {
+    return {
+      ok: false,
+      error: translateSaasError({ message: String(res.error ?? 'invalid_or_expired_join_code') }),
+    };
+  }
   return {
     ok: true,
     data: {

@@ -36,6 +36,7 @@ export const FINANCIAL_PERMISSION_KEYS = new Set<string>([
 export const OWNER_ONLY_PERMISSION_KEYS = new Set<string>([
   'company.billing.manage',
   'team.permissions.manage',
+  'company.banking.read',
 ]);
 
 export const DEFAULT_ROLE_PERMISSIONS: Record<SaasRoleKey, readonly string[]> = {
@@ -92,7 +93,6 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SaasRoleKey, readonly string[]> = 
   admin: [
     'company.settings.read',
     'company.settings.manage',
-    'company.banking.read',
     'team.read',
     'team.manage',
     'team.roles.manage',
@@ -238,6 +238,18 @@ export function translateSaasError(err: { code?: string; message?: string } | nu
   }
   if (msg.includes('only_owner_can')) {
     return 'Solo el propietario puede gestionar permisos o roles de administrador/propietario.';
+  }
+  if (msg.includes('cannot_activate_pending_membership')) {
+    return 'No se puede activar una membresía pendiente directamente. Usa el flujo de aprobación.';
+  }
+  if (msg.includes('email_not_verified')) {
+    return 'Debes verificar tu correo electrónico antes de usar un código de empresa.';
+  }
+  if (msg.includes('too_many_join_code_attempts')) {
+    return 'Demasiados intentos fallidos. Espera unos minutos antes de volver a intentarlo.';
+  }
+  if (msg.includes('invalid_permission_key')) {
+    return 'Se envió una clave de permiso no válida.';
   }
   if (msg.includes('invalid_or_expired_join_code')) {
     return 'El código de empresa no es válido, está revocado o ha caducado.';
