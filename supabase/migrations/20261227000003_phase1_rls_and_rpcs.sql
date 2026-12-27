@@ -97,8 +97,10 @@ BEGIN
 END;
 $$;
 
--- Hard floor: permissions that may NEVER be granted via permission_overrides to a role
-CREATE OR REPLACE FUNCTION private.is_permission_forbidden_for_role(
+-- Explicit ALLOWLIST of permissions delegable to each non-owner role.
+-- Default-deny: any future permission added to public.permissions is DENIED
+-- for employee, manager, and admin until explicitly allowlisted here.
+CREATE OR REPLACE FUNCTION private.is_permission_delegable_for_role(
   p_role_key TEXT,
   p_permission_key TEXT
 )
@@ -108,10 +110,10 @@ IMMUTABLE
 SET search_path = ''
 AS $$
   SELECT CASE
-    -- EMPLOYEE: strict allowlist of Worker-only operational permissions.
-    -- Even a malicious or accidental override in DB can NEVER grant Business/financial/admin access.
+    WHEN p_role_key = 'owner' THEN true
+    -- EMPLOYEE: strictly FORGE Worker operational permissions (9 keys)
     WHEN p_role_key = 'employee' THEN
-      p_permission_key NOT IN (
+      p_permission_key IN (
         'projects.read_assigned',
         'tasks.write_assigned',
         'incidents.write',
@@ -122,45 +124,94 @@ AS $$
         'time_entries.self',
         'app.worker.access'
       )
-    -- MANAGER: NEVER allowed financial, fiscal, banking, SaaS billing, compensation, or admin/owner management
+    -- MANAGER: strictly operational non-financial permissions (17 keys)
     WHEN p_role_key = 'manager' THEN
+      p_permission_key IN (
+        'team.read_assigned',
+        'projects.read_assigned',
+        'tasks.write_all',
+        'tasks.write_assigned',
+        'incidents.write',
+        'photos.write',
+        'work_logs.write',
+        'work_logs.approve',
+        'documents.read_worker',
+        'materials.read',
+        'schedule.read_assigned',
+        'schedule.write',
+        'time_entries.self',
+        'time_entries.read_team',
+        'time_entries.approve',
+        'app.business.access',
+        'app.worker.access'
+      )
+    -- ADMIN: ordinary administrative & operational management (47 keys).
+    -- Explicitly EXCLUDES banking read/write, SaaS billing read/write, and permission overrides.
+    WHEN p_role_key = 'admin' THEN
       p_permission_key IN (
         'company.fiscal.read',
         'company.settings.read',
         'company.settings.manage',
-        'company.billing.read',
-        'company.billing.manage',
-        'company.banking.read',
-        'company.banking.manage',
         'team.read_all',
+        'team.read_assigned',
         'team.manage',
         'team.roles.manage',
-        'team.permissions.manage',
         'team.compensation.read',
         'team.compensation.manage',
         'invitations.manage',
         'audit.read',
+        'clients.read',
+        'clients.write',
         'quotes.read',
         'quotes.write',
         'invoices.read',
         'invoices.write',
         'finance.read',
         'finance.write',
+        'materials.read',
+        'materials.write',
         'materials.cost.read',
-        'projects.financials.read',
+        'suppliers.read',
         'suppliers.write',
-        'purchases.write'
-      )
-    -- ADMIN: NEVER allowed SaaS billing ownership, banking mutation, or permission override control
-    WHEN p_role_key = 'admin' THEN
-      p_permission_key IN (
-        'company.billing.read',
-        'company.billing.manage',
-        'company.banking.manage',
-        'team.permissions.manage'
+        'purchases.read',
+        'purchases.write',
+        'projects.read_all',
+        'projects.read_assigned',
+        'projects.write',
+        'projects.financials.read',
+        'tasks.write_all',
+        'tasks.write_assigned',
+        'incidents.write',
+        'photos.write',
+        'work_logs.write',
+        'work_logs.approve',
+        'documents.read_all',
+        'documents.read_worker',
+        'schedule.read_all',
+        'schedule.read_assigned',
+        'schedule.write',
+        'time_entries.self',
+        'time_entries.read_team',
+        'time_entries.approve',
+        'ai.use',
+        'app.business.access',
+        'app.worker.access'
       )
     ELSE false
   END;
+$$;
+
+-- Compatibility predicate backed strictly by the explicit delegable allowlist above.
+CREATE OR REPLACE FUNCTION private.is_permission_forbidden_for_role(
+  p_role_key TEXT,
+  p_permission_key TEXT
+)
+RETURNS BOOLEAN
+LANGUAGE sql
+IMMUTABLE
+SET search_path = ''
+AS $$
+  SELECT NOT private.is_permission_delegable_for_role(p_role_key, p_permission_key);
 $$;
 
 -- Recursive audit payload redactor: prevents secrets, tokens, IBAN, or salaries from entering audit_logs
@@ -751,8 +802,16 @@ BEGIN
     RAISE EXCEPTION 'unauthenticated' USING ERRCODE = '42501';
   END IF;
 
-  IF char_length(trim(coalesce(p_name, ''))) < 2 THEN
+  IF char_length(trim(coalesce(p_name, ''))) < 2 OR char_length(trim(coalesce(p_name, ''))) > 160 THEN
     RAISE EXCEPTION 'invalid_company_name' USING ERRCODE = '22023';
+  END IF;
+
+  IF p_default_vat IS NOT NULL AND (p_default_vat < 0 OR p_default_vat > 100) THEN
+    RAISE EXCEPTION 'invalid_vat_rate' USING ERRCODE = '22023';
+  END IF;
+
+  IF trim(coalesce(p_email, '')) <> '' AND lower(trim(p_email)) !~* '^[^@\s]+@[^@\s]+\.[^@\s]+$' THEN
+    RAISE EXCEPTION 'invalid_email_format' USING ERRCODE = '22023';
   END IF;
 
   SELECT * INTO v_profile FROM public.profiles WHERE id = v_user_id;
@@ -830,7 +889,7 @@ BEGIN
 END;
 $$;
 
--- 7.2 Sensitive banking info (IBAN): strictly company.banking.read (Owner/Admin only)
+-- 7.2 Sensitive banking info (IBAN): strictly Owner (company.banking.read)
 CREATE OR REPLACE FUNCTION public.get_company_banking_info(p_company_id UUID)
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -840,12 +899,21 @@ SET search_path = ''
 AS $$
 DECLARE
   v_iban TEXT;
+  v_exists BOOLEAN;
 BEGIN
+  IF p_company_id IS NULL THEN
+    RAISE EXCEPTION 'invalid_company_id' USING ERRCODE = '22023';
+  END IF;
+
   IF NOT private.has_permission_internal(p_company_id, 'company.banking.read', auth.uid()) THEN
     RAISE EXCEPTION 'forbidden_banking_info' USING ERRCODE = '42501';
   END IF;
 
-  SELECT c.iban INTO v_iban FROM public.companies c WHERE c.id = p_company_id;
+  SELECT true, c.iban INTO v_exists, v_iban FROM public.companies c WHERE c.id = p_company_id;
+  IF NOT coalesce(v_exists, false) THEN
+    RAISE EXCEPTION 'company_not_found' USING ERRCODE = 'P0002';
+  END IF;
+
   RETURN jsonb_build_object('iban', coalesce(v_iban, ''));
 END;
 $$;
@@ -861,11 +929,19 @@ AS $$
 DECLARE
   v_company public.companies%ROWTYPE;
 BEGIN
+  IF p_company_id IS NULL THEN
+    RAISE EXCEPTION 'invalid_company_id' USING ERRCODE = '22023';
+  END IF;
+
   IF NOT private.has_permission_internal(p_company_id, 'company.billing.read', auth.uid()) THEN
     RAISE EXCEPTION 'forbidden_billing_info' USING ERRCODE = '42501';
   END IF;
 
   SELECT * INTO v_company FROM public.companies WHERE id = p_company_id;
+  IF v_company.id IS NULL THEN
+    RAISE EXCEPTION 'company_not_found' USING ERRCODE = 'P0002';
+  END IF;
+
   RETURN jsonb_build_object(
     'plan_code', v_company.plan_code,
     'subscription_status', v_company.subscription_status,
@@ -885,11 +961,19 @@ AS $$
 DECLARE
   v_company public.companies%ROWTYPE;
 BEGIN
+  IF p_company_id IS NULL THEN
+    RAISE EXCEPTION 'invalid_company_id' USING ERRCODE = '22023';
+  END IF;
+
   IF NOT private.has_permission_internal(p_company_id, 'invitations.manage', auth.uid()) THEN
     RAISE EXCEPTION 'forbidden_invitations_manage' USING ERRCODE = '42501';
   END IF;
 
   SELECT * INTO v_company FROM public.companies WHERE id = p_company_id;
+  IF v_company.id IS NULL THEN
+    RAISE EXCEPTION 'company_not_found' USING ERRCODE = 'P0002';
+  END IF;
+
   RETURN jsonb_build_object(
     'enabled', coalesce(v_company.worker_join_code_enabled, false),
     'expires_at', v_company.worker_join_code_expires_at,
@@ -921,7 +1005,13 @@ SET search_path = ''
 AS $$
 DECLARE
   v_old public.companies%ROWTYPE;
+  v_next_name TEXT;
+  v_next_mail TEXT;
 BEGIN
+  IF p_company_id IS NULL THEN
+    RAISE EXCEPTION 'invalid_company_id' USING ERRCODE = '22023';
+  END IF;
+
   IF NOT private.has_permission_internal(p_company_id, 'company.settings.manage', auth.uid()) THEN
     RAISE EXCEPTION 'forbidden_company_settings' USING ERRCODE = '42501';
   END IF;
@@ -931,19 +1021,37 @@ BEGIN
     RAISE EXCEPTION 'company_not_found' USING ERRCODE = 'P0002';
   END IF;
 
+  IF NOT v_old.is_active THEN
+    RAISE EXCEPTION 'company_inactive' USING ERRCODE = '22023';
+  END IF;
+
   IF p_iban IS NOT NULL AND NOT private.has_permission_internal(p_company_id, 'company.banking.manage', auth.uid()) THEN
     RAISE EXCEPTION 'forbidden_banking_manage' USING ERRCODE = '42501';
   END IF;
 
+  v_next_name := trim(coalesce(nullif(p_name, ''), v_old.name));
+  IF char_length(v_next_name) < 2 OR char_length(v_next_name) > 160 THEN
+    RAISE EXCEPTION 'invalid_company_name' USING ERRCODE = '22023';
+  END IF;
+
+  IF p_default_vat IS NOT NULL AND (p_default_vat < 0 OR p_default_vat > 100) THEN
+    RAISE EXCEPTION 'invalid_vat_rate' USING ERRCODE = '22023';
+  END IF;
+
+  v_next_mail := trim(coalesce(p_email, v_old.email));
+  IF v_next_mail <> '' AND lower(v_next_mail) !~* '^[^@\s]+@[^@\s]+\.[^@\s]+$' THEN
+    RAISE EXCEPTION 'invalid_email_format' USING ERRCODE = '22023';
+  END IF;
+
   UPDATE public.companies
   SET
-    name            = trim(coalesce(nullif(p_name, ''), v_old.name)),
+    name            = v_next_name,
     legal_name      = trim(coalesce(p_legal_name, v_old.legal_name)),
     tax_id          = trim(coalesce(p_tax_id, v_old.tax_id)),
     address         = trim(coalesce(p_address, v_old.address)),
     city            = trim(coalesce(p_city, v_old.city)),
     phone           = trim(coalesce(p_phone, v_old.phone)),
-    email           = trim(coalesce(p_email, v_old.email)),
+    email           = v_next_mail,
     iban            = CASE WHEN p_iban IS NOT NULL THEN trim(p_iban) ELSE v_old.iban END,
     default_vat     = coalesce(p_default_vat, v_old.default_vat),
     branch_label    = trim(coalesce(p_branch_label, v_old.branch_label)),
@@ -958,7 +1066,7 @@ BEGIN
     'company',
     p_company_id::text,
     jsonb_build_object('name', v_old.name, 'branch_label', v_old.branch_label),
-    jsonb_build_object('name', trim(coalesce(nullif(p_name, ''), v_old.name)), 'bank_details_updated', p_iban IS NOT NULL)
+    jsonb_build_object('name', v_next_name, 'bank_details_updated', p_iban IS NOT NULL)
   );
 END;
 $$;
@@ -1007,6 +1115,10 @@ DECLARE
   v_mgr public.company_memberships%ROWTYPE;
   v_emp public.company_memberships%ROWTYPE;
 BEGIN
+  IF p_company_id IS NULL OR p_manager_membership_id IS NULL OR p_employee_membership_id IS NULL OR p_assigned IS NULL THEN
+    RAISE EXCEPTION 'invalid_supervision_parameters' USING ERRCODE = '22023';
+  END IF;
+
   IF NOT private.has_permission_internal(p_company_id, 'team.manage', auth.uid()) THEN
     RAISE EXCEPTION 'forbidden_team_manage' USING ERRCODE = '42501';
   END IF;
@@ -1066,9 +1178,18 @@ DECLARE
   v_actor_role TEXT := private.get_member_role_internal(p_company_id, auth.uid());
   v_member     public.company_memberships%ROWTYPE;
   v_clean_mail TEXT := lower(trim(coalesce(p_email, '')));
+  v_clean_name TEXT := trim(coalesce(p_display_name, ''));
 BEGIN
+  IF p_company_id IS NULL THEN
+    RAISE EXCEPTION 'invalid_company_id' USING ERRCODE = '22023';
+  END IF;
+
   IF NOT private.has_permission_internal(p_company_id, 'team.manage', auth.uid()) THEN
     RAISE EXCEPTION 'forbidden_team_manage' USING ERRCODE = '42501';
+  END IF;
+
+  IF char_length(v_clean_name) < 2 OR char_length(v_clean_name) > 120 THEN
+    RAISE EXCEPTION 'invalid_display_name' USING ERRCODE = '22023';
   END IF;
 
   IF p_role_key = 'owner' THEN
@@ -1087,23 +1208,29 @@ BEGIN
     RAISE EXCEPTION 'invalid_email_format' USING ERRCODE = '22023';
   END IF;
 
-  INSERT INTO public.company_memberships (
-    company_id, user_id, role_key, display_name, job_title, specialty,
-    phone, email, membership_status, initials, color
-  ) VALUES (
-    p_company_id, NULL, p_role_key, trim(p_display_name), trim(coalesce(p_job_title, '')),
-    coalesce(nullif(trim(p_specialty), ''), 'Reformas'),
-    trim(coalesce(p_phone, '')), v_clean_mail,
-    'invited', private.make_initials(p_display_name), '#F28C28'
-  )
-  RETURNING * INTO v_member;
-
   IF p_hourly_cost IS NOT NULL THEN
     IF NOT private.has_permission_internal(p_company_id, 'team.compensation.manage', auth.uid()) THEN
       RAISE EXCEPTION 'forbidden_compensation_manage' USING ERRCODE = '42501';
     END IF;
+    IF p_hourly_cost < 0 OR p_hourly_cost > 100000 THEN
+      RAISE EXCEPTION 'invalid_compensation_amount' USING ERRCODE = '22023';
+    END IF;
+  END IF;
+
+  INSERT INTO public.company_memberships (
+    company_id, user_id, role_key, display_name, job_title, specialty,
+    phone, email, membership_status, initials, color
+  ) VALUES (
+    p_company_id, NULL, p_role_key, v_clean_name, trim(coalesce(p_job_title, '')),
+    coalesce(nullif(trim(p_specialty), ''), 'Reformas'),
+    trim(coalesce(p_phone, '')), v_clean_mail,
+    'invited', private.make_initials(v_clean_name), '#F28C28'
+  )
+  RETURNING * INTO v_member;
+
+  IF p_hourly_cost IS NOT NULL THEN
     INSERT INTO public.member_compensation (membership_id, company_id, hourly_cost, updated_by)
-    VALUES (v_member.id, p_company_id, GREATEST(0, p_hourly_cost), auth.uid());
+    VALUES (v_member.id, p_company_id, p_hourly_cost, auth.uid());
   END IF;
 
   PERFORM private.write_audit_log(
@@ -1134,10 +1261,22 @@ DECLARE
   v_raw_hex  TEXT;
   v_raw_code TEXT;
   v_expires  TIMESTAMPTZ;
-  v_days     INT := LEAST(30, GREATEST(1, coalesce(p_expires_in_days, 14)));
+  v_days     INT := coalesce(p_expires_in_days, 14);
 BEGIN
+  IF p_company_id IS NULL THEN
+    RAISE EXCEPTION 'invalid_company_id' USING ERRCODE = '22023';
+  END IF;
+
+  IF v_days < 1 OR v_days > 30 THEN
+    RAISE EXCEPTION 'invalid_expiration_days' USING ERRCODE = '22023';
+  END IF;
+
   IF NOT private.has_permission_internal(p_company_id, 'invitations.manage', auth.uid()) THEN
     RAISE EXCEPTION 'forbidden_invitations_manage' USING ERRCODE = '42501';
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM public.companies WHERE id = p_company_id AND is_active = true) THEN
+    RAISE EXCEPTION 'company_not_found' USING ERRCODE = 'P0002';
   END IF;
 
   -- 16 CSPRNG bytes = 128 bits of entropy (32 uppercase hex chars grouped 8-8-8-8)
@@ -1177,8 +1316,16 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 BEGIN
+  IF p_company_id IS NULL THEN
+    RAISE EXCEPTION 'invalid_company_id' USING ERRCODE = '22023';
+  END IF;
+
   IF NOT private.has_permission_internal(p_company_id, 'invitations.manage', auth.uid()) THEN
     RAISE EXCEPTION 'forbidden_invitations_manage' USING ERRCODE = '42501';
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM public.companies WHERE id = p_company_id AND is_active = true) THEN
+    RAISE EXCEPTION 'company_not_found' USING ERRCODE = 'P0002';
   END IF;
 
   UPDATE public.companies
@@ -1219,11 +1366,25 @@ DECLARE
   v_clean_mail TEXT := lower(trim(coalesce(p_email, '')));
   v_member     public.company_memberships%ROWTYPE;
   v_raw_token  TEXT;
-  v_expires    TIMESTAMPTZ := now() + make_interval(hours => LEAST(720, GREATEST(1, coalesce(p_expires_in_hours, 72))));
+  v_hours      INT := coalesce(p_expires_in_hours, 72);
+  v_expires    TIMESTAMPTZ;
   v_inv        public.employee_invitations%ROWTYPE;
 BEGIN
+  IF p_company_id IS NULL THEN
+    RAISE EXCEPTION 'invalid_company_id' USING ERRCODE = '22023';
+  END IF;
+
+  IF v_hours < 1 OR v_hours > 720 THEN
+    RAISE EXCEPTION 'invalid_expiration_hours' USING ERRCODE = '22023';
+  END IF;
+  v_expires := now() + make_interval(hours => v_hours);
+
   IF NOT private.has_permission_internal(p_company_id, 'invitations.manage', auth.uid()) THEN
     RAISE EXCEPTION 'forbidden_invitations_manage' USING ERRCODE = '42501';
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM public.companies WHERE id = p_company_id AND is_active = true) THEN
+    RAISE EXCEPTION 'company_not_found' USING ERRCODE = 'P0002';
   END IF;
 
   IF v_clean_mail !~* '^[^@\s]+@[^@\s]+\.[^@\s]+$' THEN
@@ -1348,6 +1509,7 @@ SET search_path = ''
 AS $$
 DECLARE
   v_user_id          UUID := auth.uid();
+  v_burst_failures   INT;
   v_recent_failures  INT;
   v_daily_failures   INT;
   v_auth_email       TEXT;
@@ -1367,6 +1529,12 @@ BEGIN
     hashtextextended('forge_join_attempt:' || v_user_id::text, 0)
   );
 
+  SELECT count(*) INTO v_burst_failures
+  FROM private.join_code_attempts
+  WHERE user_id = v_user_id
+    AND succeeded = false
+    AND attempted_at > now() - interval '1 minute';
+
   SELECT count(*) INTO v_recent_failures
   FROM private.join_code_attempts
   WHERE user_id = v_user_id
@@ -1379,7 +1547,7 @@ BEGIN
     AND succeeded = false
     AND attempted_at > now() - interval '24 hours';
 
-  IF v_recent_failures >= 5 OR v_daily_failures >= 15 THEN
+  IF v_burst_failures >= 3 OR v_recent_failures >= 5 OR v_daily_failures >= 15 THEN
     RETURN jsonb_build_object(
       'ok', false,
       'status', 'rate_limited',
@@ -1443,7 +1611,7 @@ BEGIN
     );
   END IF;
 
-  SELECT * INTO v_company FROM public.companies WHERE id = v_inv.company_id AND is_active = true;
+  SELECT * INTO v_company FROM public.companies WHERE id = v_inv.company_id AND is_active = true FOR SHARE;
   IF v_company.id IS NULL THEN
     RETURN jsonb_build_object(
       'ok', false,
@@ -1558,6 +1726,7 @@ SET search_path = ''
 AS $$
 DECLARE
   v_user_id          UUID := auth.uid();
+  v_burst_failures   INT;
   v_recent_failures  INT;
   v_daily_failures   INT;
   v_normalized       TEXT;
@@ -1581,6 +1750,12 @@ BEGIN
     hashtextextended('forge_join_attempt:' || v_user_id::text, 0)
   );
 
+  SELECT count(*) INTO v_burst_failures
+  FROM private.join_code_attempts
+  WHERE user_id = v_user_id
+    AND succeeded = false
+    AND attempted_at > now() - interval '1 minute';
+
   SELECT count(*) INTO v_recent_failures
   FROM private.join_code_attempts
   WHERE user_id = v_user_id
@@ -1593,7 +1768,7 @@ BEGIN
     AND succeeded = false
     AND attempted_at > now() - interval '24 hours';
 
-  IF v_recent_failures >= 5 OR v_daily_failures >= 15 THEN
+  IF v_burst_failures >= 3 OR v_recent_failures >= 5 OR v_daily_failures >= 15 THEN
     RETURN jsonb_build_object(
       'ok', false,
       'status', 'rate_limited',
@@ -1772,15 +1947,31 @@ SET search_path = ''
 AS $$
 DECLARE
   v_actor       UUID := auth.uid();
+  v_company_id  UUID;
   v_target      public.company_memberships%ROWTYPE;
   v_actor_role  TEXT;
   v_next_status TEXT;
 BEGIN
+  IF p_membership_id IS NULL THEN
+    RAISE EXCEPTION 'invalid_membership_id' USING ERRCODE = '22023';
+  END IF;
+
   IF p_decision NOT IN ('approve', 'reject') THEN
     RAISE EXCEPTION 'invalid_decision' USING ERRCODE = '22023';
   END IF;
 
+  SELECT company_id INTO v_company_id FROM public.company_memberships WHERE id = p_membership_id;
+  IF v_company_id IS NULL THEN
+    RAISE EXCEPTION 'membership_not_found' USING ERRCODE = 'P0002';
+  END IF;
+
+  -- Deterministic lock order: advisory xact lock -> company row -> membership row
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended('forge_last_owner_guard:' || v_company_id::text, 0)
+  );
+  PERFORM 1 FROM public.companies WHERE id = v_company_id FOR UPDATE;
   SELECT * INTO v_target FROM public.company_memberships WHERE id = p_membership_id FOR UPDATE;
+
   IF v_target.id IS NULL THEN
     RAISE EXCEPTION 'membership_not_found' USING ERRCODE = 'P0002';
   END IF;
@@ -1833,7 +2024,7 @@ BEGIN
 END;
 $$;
 
--- 7.13 Update member role (strict Owner supremacy + concurrency lock on company row)
+-- 7.13 Update member role (strict Owner supremacy + deterministic last-owner lock)
 CREATE OR REPLACE FUNCTION public.update_member_role(
   p_membership_id UUID,
   p_new_role_key TEXT
@@ -1845,21 +2036,33 @@ SET search_path = ''
 AS $$
 DECLARE
   v_actor      UUID := auth.uid();
+  v_company_id UUID;
   v_target     public.company_memberships%ROWTYPE;
   v_actor_role TEXT;
 BEGIN
+  IF p_membership_id IS NULL THEN
+    RAISE EXCEPTION 'invalid_membership_id' USING ERRCODE = '22023';
+  END IF;
+
   IF p_new_role_key NOT IN ('owner', 'admin', 'manager', 'employee') THEN
     RAISE EXCEPTION 'invalid_role_key' USING ERRCODE = '22023';
   END IF;
 
-  SELECT * INTO v_target FROM public.company_memberships WHERE id = p_membership_id;
-  IF v_target.id IS NULL THEN
+  SELECT company_id INTO v_company_id FROM public.company_memberships WHERE id = p_membership_id;
+  IF v_company_id IS NULL THEN
     RAISE EXCEPTION 'membership_not_found' USING ERRCODE = 'P0002';
   END IF;
 
-  -- Lock company row to serialize concurrent role mutations cleanly
-  PERFORM 1 FROM public.companies WHERE id = v_target.company_id FOR UPDATE;
+  -- Deterministic lock order: advisory xact lock -> company row -> membership row
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended('forge_last_owner_guard:' || v_company_id::text, 0)
+  );
+  PERFORM 1 FROM public.companies WHERE id = v_company_id FOR UPDATE;
   SELECT * INTO v_target FROM public.company_memberships WHERE id = p_membership_id FOR UPDATE;
+
+  IF v_target.id IS NULL THEN
+    RAISE EXCEPTION 'membership_not_found' USING ERRCODE = 'P0002';
+  END IF;
 
   IF NOT private.has_permission_internal(v_target.company_id, 'team.roles.manage', v_actor) THEN
     RAISE EXCEPTION 'forbidden_roles_manage' USING ERRCODE = '42501';
@@ -1867,6 +2070,11 @@ BEGIN
 
   IF v_target.user_id = v_actor THEN
     RAISE EXCEPTION 'cannot_modify_own_role' USING ERRCODE = '42501';
+  END IF;
+
+  IF v_target.membership_status NOT IN ('active', 'suspended') THEN
+    RAISE EXCEPTION 'invalid_status_transition: solo se puede cambiar el rol de membresías activas o suspendidas.'
+      USING ERRCODE = '22023';
   END IF;
 
   v_actor_role := private.get_member_role_internal(v_target.company_id, v_actor);
@@ -1898,7 +2106,7 @@ BEGIN
 END;
 $$;
 
--- 7.14 Update permission overrides (Owner only + validates keys, types & role ceilings)
+-- 7.14 Update permission overrides (Owner only + explicit delegable allowlist)
 CREATE OR REPLACE FUNCTION public.update_member_permissions(
   p_membership_id UUID,
   p_overrides JSONB
@@ -1913,6 +2121,10 @@ DECLARE
   v_key    TEXT;
   v_val    JSONB;
 BEGIN
+  IF p_membership_id IS NULL THEN
+    RAISE EXCEPTION 'invalid_membership_id' USING ERRCODE = '22023';
+  END IF;
+
   IF jsonb_typeof(coalesce(p_overrides, '{}'::jsonb)) <> 'object' THEN
     RAISE EXCEPTION 'invalid_overrides_json' USING ERRCODE = '22023';
   END IF;
@@ -1930,7 +2142,7 @@ BEGIN
     RAISE EXCEPTION 'cannot_override_owner_permissions' USING ERRCODE = '42501';
   END IF;
 
-  -- Validate every override entry strictly
+  -- Validate every override entry strictly against catalog & explicit allowlist
   FOR v_key, v_val IN SELECT * FROM jsonb_each(coalesce(p_overrides, '{}'::jsonb)) LOOP
     IF jsonb_typeof(v_val) <> 'boolean' THEN
       RAISE EXCEPTION 'invalid_override_value_type' USING ERRCODE = '22023';
@@ -1938,7 +2150,7 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM public.permissions WHERE key = v_key) THEN
       RAISE EXCEPTION 'unknown_permission_key' USING ERRCODE = '22023';
     END IF;
-    IF v_val::text::boolean AND private.is_permission_forbidden_for_role(v_target.role_key, v_key) THEN
+    IF v_val::text::boolean AND NOT private.is_permission_delegable_for_role(v_target.role_key, v_key) THEN
       RAISE EXCEPTION 'forbidden_override_for_role: % no está permitido para el rol %.', v_key, v_target.role_key
         USING ERRCODE = '42501';
     END IF;
@@ -1959,7 +2171,7 @@ BEGIN
 END;
 $$;
 
--- 7.15 Suspend / reactivate / revoke membership (strict Owner protection + concurrency lock)
+-- 7.15 Suspend / reactivate / revoke membership (explicit state machine + deterministic lock)
 CREATE OR REPLACE FUNCTION public.set_membership_status(
   p_membership_id UUID,
   p_status TEXT
@@ -1971,20 +2183,33 @@ SET search_path = ''
 AS $$
 DECLARE
   v_actor      UUID := auth.uid();
+  v_company_id UUID;
   v_target     public.company_memberships%ROWTYPE;
   v_actor_role TEXT;
 BEGIN
+  IF p_membership_id IS NULL THEN
+    RAISE EXCEPTION 'invalid_membership_id' USING ERRCODE = '22023';
+  END IF;
+
   IF p_status NOT IN ('active', 'suspended', 'revoked') THEN
     RAISE EXCEPTION 'invalid_membership_status' USING ERRCODE = '22023';
   END IF;
 
-  SELECT * INTO v_target FROM public.company_memberships WHERE id = p_membership_id;
-  IF v_target.id IS NULL THEN
+  SELECT company_id INTO v_company_id FROM public.company_memberships WHERE id = p_membership_id;
+  IF v_company_id IS NULL THEN
     RAISE EXCEPTION 'membership_not_found' USING ERRCODE = 'P0002';
   END IF;
 
-  PERFORM 1 FROM public.companies WHERE id = v_target.company_id FOR UPDATE;
+  -- Deterministic lock order: advisory xact lock -> company row -> membership row
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended('forge_last_owner_guard:' || v_company_id::text, 0)
+  );
+  PERFORM 1 FROM public.companies WHERE id = v_company_id FOR UPDATE;
   SELECT * INTO v_target FROM public.company_memberships WHERE id = p_membership_id FOR UPDATE;
+
+  IF v_target.id IS NULL THEN
+    RAISE EXCEPTION 'membership_not_found' USING ERRCODE = 'P0002';
+  END IF;
 
   IF NOT private.has_permission_internal(v_target.company_id, 'team.manage', v_actor) THEN
     RAISE EXCEPTION 'forbidden_team_manage' USING ERRCODE = '42501';
@@ -1999,9 +2224,29 @@ BEGIN
     RAISE EXCEPTION 'only_owner_can_change_admin_or_owner_status' USING ERRCODE = '42501';
   END IF;
 
+  -- Explicit state transition rules:
+  -- 1) Never bypass approval of pending/invited records via set_membership_status.
+  -- 2) Never silently reactivate a revoked membership without a new invitation/request.
+  IF v_target.membership_status IN ('pending', 'invited') THEN
+    RAISE EXCEPTION 'invalid_status_transition: usa review_membership_request para solicitudes pendientes o invitadas.'
+      USING ERRCODE = '22023';
+  END IF;
+
+  IF v_target.membership_status = 'revoked' AND p_status <> 'revoked' THEN
+    RAISE EXCEPTION 'invalid_status_transition: una membresía revocada requiere una nueva invitación o solicitud.'
+      USING ERRCODE = '22023';
+  END IF;
+
   UPDATE public.company_memberships
   SET membership_status = p_status
   WHERE id = v_target.id;
+
+  -- Remove stale supervision links when suspending or revoking a member
+  IF p_status IN ('suspended', 'revoked') THEN
+    DELETE FROM public.member_supervision
+    WHERE company_id = v_target.company_id
+      AND (manager_membership_id = v_target.id OR employee_membership_id = v_target.id);
+  END IF;
 
   PERFORM private.write_audit_log(
     v_target.company_id,
@@ -2016,7 +2261,7 @@ BEGIN
 END;
 $$;
 
--- 7.16 Update salary/hourly cost (Admin CANNOT alter Owner or peer Admin compensation)
+-- 7.16 Update salary/hourly cost (Admin CANNOT alter Owner or peer Admin; rejects negative values)
 CREATE OR REPLACE FUNCTION public.upsert_member_compensation(
   p_membership_id UUID,
   p_hourly_cost NUMERIC
@@ -2030,9 +2275,21 @@ DECLARE
   v_target     public.company_memberships%ROWTYPE;
   v_actor_role TEXT;
 BEGIN
+  IF p_membership_id IS NULL THEN
+    RAISE EXCEPTION 'invalid_membership_id' USING ERRCODE = '22023';
+  END IF;
+
+  IF p_hourly_cost IS NULL OR p_hourly_cost < 0 OR p_hourly_cost > 100000 THEN
+    RAISE EXCEPTION 'invalid_compensation_amount' USING ERRCODE = '22023';
+  END IF;
+
   SELECT * INTO v_target FROM public.company_memberships WHERE id = p_membership_id;
   IF v_target.id IS NULL THEN
     RAISE EXCEPTION 'membership_not_found' USING ERRCODE = 'P0002';
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM public.companies WHERE id = v_target.company_id AND is_active = true) THEN
+    RAISE EXCEPTION 'company_inactive' USING ERRCODE = '22023';
   END IF;
 
   IF NOT private.has_permission_internal(v_target.company_id, 'team.compensation.manage', auth.uid()) THEN
@@ -2045,7 +2302,7 @@ BEGIN
   END IF;
 
   INSERT INTO public.member_compensation (membership_id, company_id, hourly_cost, updated_by)
-  VALUES (v_target.id, v_target.company_id, GREATEST(0, p_hourly_cost), auth.uid())
+  VALUES (v_target.id, v_target.company_id, p_hourly_cost, auth.uid())
   ON CONFLICT (membership_id) DO UPDATE SET
     hourly_cost = EXCLUDED.hourly_cost,
     updated_by  = auth.uid(),

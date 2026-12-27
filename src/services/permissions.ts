@@ -37,12 +37,15 @@ export const FINANCIAL_PERMISSION_KEYS = new Set<string>([
 export const OWNER_ONLY_PERMISSION_KEYS = new Set<string>([
   'company.billing.read',
   'company.billing.manage',
+  'company.banking.read',
   'company.banking.manage',
   'team.permissions.manage',
 ]);
 
 /**
- * Mirrors private.is_permission_forbidden_for_role in PostgreSQL.
+ * Mirrors private.is_permission_delegable_for_role in PostgreSQL.
+ * Default-deny allowlist: any unknown/future permission is denied for
+ * employee, manager, and admin until explicitly allowlisted.
  * UI helper only — authoritative enforcement ALWAYS runs inside PostgreSQL.
  */
 export const EMPLOYEE_ALLOWED_PERMISSIONS = new Set<string>([
@@ -57,42 +60,92 @@ export const EMPLOYEE_ALLOWED_PERMISSIONS = new Set<string>([
   'app.worker.access',
 ]);
 
-export const MANAGER_FORBIDDEN_PERMISSIONS = new Set<string>([
+export const MANAGER_ALLOWED_PERMISSIONS = new Set<string>([
+  'team.read_assigned',
+  'projects.read_assigned',
+  'tasks.write_all',
+  'tasks.write_assigned',
+  'incidents.write',
+  'photos.write',
+  'work_logs.write',
+  'work_logs.approve',
+  'documents.read_worker',
+  'materials.read',
+  'schedule.read_assigned',
+  'schedule.write',
+  'time_entries.self',
+  'time_entries.read_team',
+  'time_entries.approve',
+  'app.business.access',
+  'app.worker.access',
+]);
+
+export const ADMIN_ALLOWED_PERMISSIONS = new Set<string>([
   'company.fiscal.read',
   'company.settings.read',
   'company.settings.manage',
-  'company.billing.read',
-  'company.billing.manage',
-  'company.banking.read',
-  'company.banking.manage',
   'team.read_all',
+  'team.read_assigned',
   'team.manage',
   'team.roles.manage',
-  'team.permissions.manage',
   'team.compensation.read',
   'team.compensation.manage',
   'invitations.manage',
   'audit.read',
+  'clients.read',
+  'clients.write',
   'quotes.read',
   'quotes.write',
   'invoices.read',
   'invoices.write',
   'finance.read',
   'finance.write',
+  'materials.read',
+  'materials.write',
   'materials.cost.read',
-  'projects.financials.read',
+  'suppliers.read',
   'suppliers.write',
+  'purchases.read',
   'purchases.write',
+  'projects.read_all',
+  'projects.read_assigned',
+  'projects.write',
+  'projects.financials.read',
+  'tasks.write_all',
+  'tasks.write_assigned',
+  'incidents.write',
+  'photos.write',
+  'work_logs.write',
+  'work_logs.approve',
+  'documents.read_all',
+  'documents.read_worker',
+  'schedule.read_all',
+  'schedule.read_assigned',
+  'schedule.write',
+  'time_entries.self',
+  'time_entries.read_team',
+  'time_entries.approve',
+  'ai.use',
+  'app.business.access',
+  'app.worker.access',
 ]);
+
+export function isPermissionDelegableForRole(
+  roleKey: SaasRoleKey,
+  permissionKey: string
+): boolean {
+  if (roleKey === 'owner') return true;
+  if (roleKey === 'employee') return EMPLOYEE_ALLOWED_PERMISSIONS.has(permissionKey);
+  if (roleKey === 'manager') return MANAGER_ALLOWED_PERMISSIONS.has(permissionKey);
+  if (roleKey === 'admin') return ADMIN_ALLOWED_PERMISSIONS.has(permissionKey);
+  return false;
+}
 
 export function isPermissionForbiddenForRole(
   roleKey: SaasRoleKey,
   permissionKey: string
 ): boolean {
-  if (roleKey === 'employee') return !EMPLOYEE_ALLOWED_PERMISSIONS.has(permissionKey);
-  if (roleKey === 'manager') return MANAGER_FORBIDDEN_PERMISSIONS.has(permissionKey);
-  if (roleKey === 'admin') return OWNER_ONLY_PERMISSION_KEYS.has(permissionKey);
-  return false;
+  return !isPermissionDelegableForRole(roleKey, permissionKey);
 }
 
 export const DEFAULT_ROLE_PERMISSIONS: Record<SaasRoleKey, readonly string[]> = {
@@ -150,86 +203,9 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<SaasRoleKey, readonly string[]> = 
     'app.business.access',
     'app.worker.access',
   ],
-  admin: [
-    'company.fiscal.read',
-    'company.settings.read',
-    'company.settings.manage',
-    'company.banking.read',
-    'team.read_all',
-    'team.read_assigned',
-    'team.manage',
-    'team.roles.manage',
-    'team.compensation.read',
-    'team.compensation.manage',
-    'invitations.manage',
-    'audit.read',
-    'clients.read',
-    'clients.write',
-    'quotes.read',
-    'quotes.write',
-    'invoices.read',
-    'invoices.write',
-    'finance.read',
-    'finance.write',
-    'materials.read',
-    'materials.write',
-    'materials.cost.read',
-    'suppliers.read',
-    'suppliers.write',
-    'purchases.read',
-    'purchases.write',
-    'projects.read_all',
-    'projects.read_assigned',
-    'projects.write',
-    'projects.financials.read',
-    'tasks.write_all',
-    'tasks.write_assigned',
-    'incidents.write',
-    'photos.write',
-    'work_logs.write',
-    'work_logs.approve',
-    'documents.read_all',
-    'documents.read_worker',
-    'schedule.read_all',
-    'schedule.read_assigned',
-    'schedule.write',
-    'time_entries.self',
-    'time_entries.read_team',
-    'time_entries.approve',
-    'ai.use',
-    'app.business.access',
-    'app.worker.access',
-  ],
-  manager: [
-    'team.read_assigned',
-    'projects.read_assigned',
-    'tasks.write_all',
-    'tasks.write_assigned',
-    'incidents.write',
-    'photos.write',
-    'work_logs.write',
-    'work_logs.approve',
-    'documents.read_worker',
-    'materials.read',
-    'schedule.read_assigned',
-    'schedule.write',
-    'time_entries.self',
-    'time_entries.read_team',
-    'time_entries.approve',
-    'app.business.access',
-    'app.worker.access',
-  ],
-  employee: [
-    'projects.read_assigned',
-    'tasks.write_assigned',
-    'incidents.write',
-    'photos.write',
-    'work_logs.write',
-    'documents.read_worker',
-    'schedule.read_assigned',
-    'time_entries.self',
-    'app.worker.access',
-  ],
+  admin: Array.from(ADMIN_ALLOWED_PERMISSIONS),
+  manager: Array.from(MANAGER_ALLOWED_PERMISSIONS),
+  employee: Array.from(EMPLOYEE_ALLOWED_PERMISSIONS),
 };
 
 /**
@@ -345,6 +321,9 @@ export function translateSaasError(err: { code?: string; message?: string } | nu
   if (msg.includes('rate_limited')) {
     return 'Demasiados intentos fallidos. Espera antes de volver a intentarlo.';
   }
+  if (msg.includes('forbidden_banking_info')) {
+    return 'Solo el propietario puede consultar los datos bancarios de la empresa.';
+  }
   if (msg.includes('forbidden_banking_manage')) {
     return 'Solo el propietario puede modificar los datos bancarios de la empresa.';
   }
@@ -354,8 +333,32 @@ export function translateSaasError(err: { code?: string; message?: string } | nu
   if (msg.includes('forbidden')) {
     return 'No tienes permisos suficientes en el servidor para realizar esta operación.';
   }
+  if (msg.includes('invalid_compensation_amount')) {
+    return 'El coste por hora debe estar entre 0 y 100.000.';
+  }
+  if (msg.includes('invalid_vat_rate')) {
+    return 'El porcentaje de IVA debe estar entre 0 y 100.';
+  }
+  if (msg.includes('invalid_status_transition')) {
+    return 'Transición de estado de membresía no permitida.';
+  }
+  if (msg.includes('invalid_display_name')) {
+    return 'Introduce un nombre válido (entre 2 y 120 caracteres).';
+  }
+  if (msg.includes('invalid_expiration_days')) {
+    return 'La caducidad del código debe estar entre 1 y 30 días.';
+  }
+  if (msg.includes('invalid_expiration_hours')) {
+    return 'La caducidad de la invitación debe estar entre 1 y 720 horas.';
+  }
+  if (msg.includes('company_inactive')) {
+    return 'La empresa seleccionada no está activa.';
+  }
+  if (msg.includes('company_not_found')) {
+    return 'La empresa indicada no existe.';
+  }
   if (msg.includes('invalid_company_name')) {
-    return 'Introduce un nombre de empresa válido (mínimo 2 caracteres).';
+    return 'Introduce un nombre de empresa válido (entre 2 y 160 caracteres).';
   }
   if (msg.includes('unauthenticated')) {
     return 'Debes iniciar sesión primero.';

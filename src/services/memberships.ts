@@ -93,8 +93,14 @@ export async function createEmployeeDraft(input: {
   hourlyCost?: number;
 }): Promise<ServiceResult<{ membershipId: string }>> {
   if (!supabase) return { ok: false, error: 'Supabase no está configurado.' };
-  if (input.displayName.trim().length < 2) {
-    return { ok: false, error: 'El nombre del trabajador debe tener al menos 2 caracteres.' };
+  if (input.displayName.trim().length < 2 || input.displayName.trim().length > 120) {
+    return { ok: false, error: 'El nombre del trabajador debe tener entre 2 y 120 caracteres.' };
+  }
+  if (
+    input.hourlyCost !== undefined &&
+    (!Number.isFinite(input.hourlyCost) || input.hourlyCost < 0 || input.hourlyCost > 100000)
+  ) {
+    return { ok: false, error: 'El coste por hora debe estar entre 0 y 100.000.' };
   }
 
   const { data, error } = await supabase.rpc('create_employee_membership_draft', {
@@ -229,9 +235,12 @@ export async function upsertMemberCompensation(
   hourlyCost: number
 ): Promise<ServiceResult<void>> {
   if (!supabase) return { ok: false, error: 'Supabase no está configurado.' };
+  if (!Number.isFinite(hourlyCost) || hourlyCost < 0 || hourlyCost > 100000) {
+    return { ok: false, error: 'El coste por hora debe estar entre 0 y 100.000.' };
+  }
   const { error } = await supabase.rpc('upsert_member_compensation', {
     p_membership_id: membershipId,
-    p_hourly_cost: Math.max(0, hourlyCost),
+    p_hourly_cost: hourlyCost,
   });
   if (error) {
     return {

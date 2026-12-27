@@ -9,8 +9,8 @@ BEGIN;
 
 INSERT INTO public.roles (key, label, description, hierarchy_rank)
 VALUES
-  ('owner',    'Propietario',   'Control total de la empresa, usuarios, permisos, finanzas y suscripción.', 100),
-  ('admin',    'Administrador', 'Gestión operativa y administrativa. No puede alterar ni destituir al Owner ni a otros Admin.', 80),
+  ('owner',    'Propietario',   'Control total de la empresa, usuarios, permisos, banca, finanzas y suscripción.', 100),
+  ('admin',    'Administrador', 'Gestión administrativa ordinaria y operativa. Sin acceso bancario, facturación SaaS, compensación del Owner ni privilegios exclusivos del propietario.', 80),
   ('manager',  'Encargado',     'Gestión operativa de obras y trabajadores asignados. Sin acceso financiero, fiscal ni bancario.', 50),
   ('employee', 'Trabajador',    'Acceso exclusivo a FORGE Worker: obras asignadas, tareas propias, fichajes, partes y fotos.', 10)
 ON CONFLICT (key) DO UPDATE SET
@@ -22,20 +22,20 @@ INSERT INTO public.permissions (key, module, description)
 VALUES
   -- Company & SaaS
   ('company.fiscal.read',      'settings',  'Ver datos fiscales, legales y prefijos de la empresa'),
-  ('company.settings.read',    'settings',  'Ver configuración administrativa de la empresa'),
+  ('company.settings.read',    'settings',  'Ver configuración administrativa ordinaria de la empresa'),
   ('company.settings.manage',  'settings',  'Editar datos fiscales y prefijos de la empresa'),
-  ('company.billing.read',     'billing',   'Consultar plan, suscripción y estado de facturación SaaS'),
-  ('company.billing.manage',   'billing',   'Gestionar plan y suscripción SaaS'),
-  ('company.banking.read',     'finance',   'Ver IBAN y datos bancarios de la empresa'),
-  ('company.banking.manage',   'finance',   'Editar IBAN y datos bancarios de la empresa'),
+  ('company.billing.read',     'billing',   'Consultar plan, suscripción y estado de facturación SaaS (solo Owner)'),
+  ('company.billing.manage',   'billing',   'Gestionar plan y suscripción SaaS (solo Owner)'),
+  ('company.banking.read',     'finance',   'Ver IBAN y datos bancarios de la empresa (solo Owner)'),
+  ('company.banking.manage',   'finance',   'Editar IBAN y datos bancarios de la empresa (solo Owner)'),
   -- Team, Roles & Invitations
   ('team.read_all',            'team',      'Ver todas las membresías de la empresa'),
   ('team.read_assigned',       'team',      'Ver únicamente trabajadores asignados al encargado'),
-  ('team.manage',              'team',      'Crear fichas, aprobar/suspender miembros (salvo Owner/Admin)'),
+  ('team.manage',              'team',      'Crear fichas, aprobar invitaciones directas y suspender miembros (salvo Owner/Admin)'),
   ('team.roles.manage',        'team',      'Cambiar roles (Owner todo; Admin nunca toca Owner/Admin)'),
-  ('team.permissions.manage',  'team',      'Modificar permission_overrides de miembros'),
-  ('team.compensation.read',   'finance',   'Consultar costes salariales / coste hora'),
-  ('team.compensation.manage', 'finance',   'Editar costes salariales / coste hora'),
+  ('team.permissions.manage',  'team',      'Modificar permission_overrides de miembros (solo Owner)'),
+  ('team.compensation.read',   'finance',   'Consultar costes salariales / coste hora (Admin: solo manager/employee)'),
+  ('team.compensation.manage', 'finance',   'Editar costes salariales / coste hora (Admin: solo manager/employee)'),
   ('invitations.manage',       'team',      'Crear, revocar y regenerar invitaciones y código de empresa'),
   ('audit.read',               'audit',     'Consultar registro de auditoría'),
   -- Clients, Quotes, Invoices, Finance
@@ -93,6 +93,7 @@ WHERE role_key = 'admin'
   AND permission_key IN (
     'company.billing.manage',
     'company.billing.read',
+    'company.banking.read',
     'company.banking.manage',
     'team.permissions.manage'
   );
@@ -116,13 +117,15 @@ INSERT INTO public.role_permissions (role_key, permission_key)
 SELECT 'owner', p.key FROM public.permissions p
 ON CONFLICT (role_key, permission_key) DO NOTHING;
 
--- ADMIN: operational + financial management, WITHOUT SaaS billing, IBAN write, or owner permission overrides
+-- ADMIN: ordinary administrative & operational management, WITHOUT banking read/write,
+--        SaaS billing read/write, or owner-only permission overrides.
 INSERT INTO public.role_permissions (role_key, permission_key)
 SELECT 'admin', p.key
 FROM public.permissions p
 WHERE p.key NOT IN (
   'company.billing.manage',
   'company.billing.read',
+  'company.banking.read',
   'company.banking.manage',
   'team.permissions.manage'
 )

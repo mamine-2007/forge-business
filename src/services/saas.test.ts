@@ -39,7 +39,7 @@ test('manager is strictly scoped and lacks global team/company fiscal access', (
   assert.equal(DEFAULT_ROLE_PERMISSIONS.manager.includes('projects.write'), false);
 });
 
-test('admin lacks Owner-only billing, IBAN write, and permission override controls', () => {
+test('admin lacks Owner-only banking read/write, billing, and permission override controls', () => {
   for (const perm of OWNER_ONLY_PERMISSION_KEYS) {
     assert.equal(
       DEFAULT_ROLE_PERMISSIONS.admin.includes(perm),
@@ -49,9 +49,13 @@ test('admin lacks Owner-only billing, IBAN write, and permission override contro
     assert.equal(isPermissionForbiddenForRole('admin', perm), true);
     assert.equal(isPermissionForbiddenForRole('owner', perm), false);
   }
+  assert.equal(DEFAULT_ROLE_PERMISSIONS.admin.includes('company.banking.read'), false);
+  assert.equal(DEFAULT_ROLE_PERMISSIONS.admin.includes('company.banking.manage'), false);
+  assert.equal(DEFAULT_ROLE_PERMISSIONS.admin.includes('company.fiscal.read'), true);
+  assert.equal(DEFAULT_ROLE_PERMISSIONS.admin.includes('company.settings.manage'), true);
 });
 
-test('employee only receives FORGE Worker access and hard ceiling blocks Business/financial overrides', () => {
+test('explicit delegable allowlist denies Business/financial overrides AND unknown future keys by default', () => {
   assert.equal(DEFAULT_ROLE_PERMISSIONS.employee.includes('app.worker.access'), true);
   assert.equal(DEFAULT_ROLE_PERMISSIONS.employee.includes('app.business.access'), false);
   assert.equal(isPermissionForbiddenForRole('employee', 'app.worker.access'), false);
@@ -61,6 +65,12 @@ test('employee only receives FORGE Worker access and hard ceiling blocks Busines
   assert.equal(isPermissionForbiddenForRole('manager', 'team.read_all'), true);
   assert.equal(isPermissionForbiddenForRole('manager', 'company.banking.read'), true);
   assert.equal(isPermissionForbiddenForRole('manager', 'finance.read'), true);
+  assert.equal(isPermissionForbiddenForRole('admin', 'company.banking.read'), true);
+  // Default-deny for unlisted future permission keys
+  assert.equal(isPermissionForbiddenForRole('employee', 'future.secret.module'), true);
+  assert.equal(isPermissionForbiddenForRole('manager', 'future.secret.module'), true);
+  assert.equal(isPermissionForbiddenForRole('admin', 'future.secret.module'), true);
+  assert.equal(isPermissionForbiddenForRole('owner', 'future.secret.module'), false);
 });
 
 test('admin cannot alter owner or another admin or promote anyone to owner/admin', () => {
@@ -104,4 +114,9 @@ test('translateSaasError detects missing schema and maps PostgreSQL security exc
   assert.match(translateSaasError({ message: 'invitation_expired' }), /caducado/i);
   assert.match(translateSaasError({ message: 'invalid_or_expired_join_code' }), /código/i);
   assert.match(translateSaasError({ message: 'rate_limited' }), /intentos/i);
+  assert.match(translateSaasError({ message: 'invalid_compensation_amount' }), /coste/i);
+  assert.match(translateSaasError({ message: 'invalid_vat_rate' }), /iva/i);
+  assert.match(translateSaasError({ message: 'invalid_status_transition' }), /transición/i);
+  assert.match(translateSaasError({ message: 'invalid_display_name' }), /nombre/i);
+  assert.match(translateSaasError({ message: 'forbidden_banking_info' }), /bancari/i);
 });
