@@ -24,6 +24,7 @@ import {
   resetWorkspaceState,
   saveWorkspaceState,
 } from './services/storage';
+import { AuthProvider } from './contexts/AuthContext';
 import {
   calculateDocumentTotals,
   calculatePurchaseTotal,
@@ -497,7 +498,8 @@ export default function App() {
   };
 
   return (
-    <AppShell
+    <AuthProvider>
+      <AppShell
       state={state}
       activeModule={activeModule}
       onNavigate={navigate}
@@ -662,6 +664,7 @@ export default function App() {
           {toast}
         </div>
       )}
-    </AppShell>
+      </AppShell>
+    </AuthProvider>
   );
 }

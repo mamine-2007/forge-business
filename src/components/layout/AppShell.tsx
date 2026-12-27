@@ -32,6 +32,8 @@ import type { ForgeWorkspaceState, NavModule } from '../../types/forge';
 import { translations } from '../../i18n/translations';
 import { IMG_AVATAR_DIRECTOR } from '../../data/seedData';
 import { ForgeLogo, SafeImage } from '../ui/ForgePrimitives';
+import { useAuth } from '../../contexts/AuthContext';
+import { ROLE_LABELS } from '../../services/permissions';
 
 export type QuickCreateAction = 'client' | 'estimate' | 'invoice' | 'project' | 'expense' | 'task';
 
@@ -90,6 +92,15 @@ export function AppShell({
   children,
 }: AppShellProps) {
   const t = translations[state.language];
+  const auth = useAuth();
+  const displayUserName = auth.user
+    ? auth.profile?.fullName || auth.user.email || 'Usuario'
+    : 'Carlos Mendoza';
+  const displayUserSubtitle = auth.user
+    ? auth.activeRole
+      ? `${ROLE_LABELS[auth.activeRole]} · Supabase`
+      : 'Sesión verificada'
+    : 'Director de Operaciones';
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -330,20 +341,20 @@ export function AppShell({
           <button
             type="button"
             onClick={() => handleNavClick('settings')}
-            aria-label="Perfil de Carlos Mendoza"
+            aria-label={`Perfil de ${displayUserName}`}
             className={`w-full flex items-center gap-2.5 p-2 rounded-lg hover:bg-[#171A20] text-left cursor-pointer ${
               isCollapsed ? 'justify-center' : ''
             }`}
           >
             <SafeImage
               src={IMG_AVATAR_DIRECTOR}
-              alt="Carlos Mendoza"
+              alt={displayUserName}
               className="w-7 h-7 rounded-full object-cover object-top ring-1 ring-[#2E323C] shrink-0"
             />
             {!isCollapsed && (
               <div className="min-w-0 flex-1">
-                <div className="text-xs font-medium text-white truncate">Carlos Mendoza</div>
-                <div className="text-[10px] text-[#8A9099] truncate">Director de Operaciones</div>
+                <div className="text-xs font-medium text-white truncate">{displayUserName}</div>
+                <div className="text-[10px] text-[#8A9099] truncate">{displayUserSubtitle}</div>
               </div>
             )}
           </button>

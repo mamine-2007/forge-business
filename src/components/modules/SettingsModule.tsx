@@ -1,12 +1,20 @@
 import React, { useState } from 'react';
-import { RotateCcw, Check } from 'lucide-react';
+import { RotateCcw, Check, Loader2 } from 'lucide-react';
 import type { CompanyProfile, ForgeWorkspaceState, Language } from '../../types/forge';
+import {
+  checkSupabaseConnection,
+  getSupabaseConfigStatus,
+  type SupabaseConnectionResult,
+} from '../../services/supabase';
+import { useAuth } from '../../contexts/AuthContext';
+import { SaasOrganizationPanel } from '../settings/SaasOrganizationPanel';
 import {
   ConfirmDialog,
   inputCls,
   labelCls,
   PageHeader,
   primaryBtnCls,
+  secondaryBtnCls,
   SegmentedFilter,
 } from '../ui/ForgePrimitives';
 
@@ -29,6 +37,53 @@ export function SettingsModule({
   const [form, setForm] = useState<CompanyProfile>(activeCompany);
   const [savedBanner, setSavedBanner] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
+  const [checkingConn, setCheckingConn] = useState(false);
+  const [connResult, setConnResult] = useState<SupabaseConnectionResult | null>(null);
+  const supabaseConfig = getSupabaseConfigStatus();
+  const auth = useAuth();
+
+  const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin');
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authName, setAuthName] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authFeedback, setAuthFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!authEmail.trim() || !authPassword) return;
+    setAuthBusy(true);
+    setAuthFeedback(null);
+    const res =
+      authMode === 'signin'
+        ? await auth.signIn(authEmail, authPassword)
+        : await auth.signUp(authEmail, authPassword, authName);
+    setAuthFeedback({ ok: res.ok, message: res.message });
+    if (res.ok && authMode === 'signin') {
+      setAuthPassword('');
+    }
+    setAuthBusy(false);
+  };
+
+  const handleResetPassword = async () => {
+    if (!authEmail.trim()) {
+      setAuthFeedback({ ok: false, message: 'Introduce tu correo electrónico para recuperar el acceso.' });
+      return;
+    }
+    setAuthBusy(true);
+    setAuthFeedback(null);
+    const res = await auth.resetPassword(authEmail);
+    setAuthFeedback({ ok: res.ok, message: res.message });
+    setAuthBusy(false);
+  };
+
+  const handleCheckConnection = async () => {
+    setCheckingConn(true);
+    setConnResult(null);
+    const result = await checkSupabaseConnection();
+    setConnResult(result);
+    setCheckingConn(false);
+  };
 
   React.useEffect(() => {
     setForm(activeCompany);
@@ -155,6 +210,147 @@ export function SettingsModule({
                 <span>Facturación demo (no homologada VeriFactu)</span>
               </li>
             </ul>
+
+            <div className="pt-3 border-t border-[#EEF0F3] space-y-2.5">
+              <div className="text-[11px] text-[#6B7280]">
+                Cliente Supabase:{' '}
+                <span className="font-medium text-[#17191C]">
+                  {supabaseConfig.configured ? supabaseConfig.urlHost : 'Variables no configuradas'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={handleCheckConnection}
+                disabled={checkingConn}
+                className={secondaryBtnCls}
+              >
+                {checkingConn && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Comprobar conexión
+              </button>
+              {connResult && (
+                <p
+                  className={`text-[11px] leading-relaxed ${
+                    connResult.ok ? 'text-[#15803D]' : 'text-[#B45309]'
+                  }`}
+                >
+                  {connResult.message}
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="bg-white border border-[#E6E8EC] rounded-2xl p-5 space-y-3">
+            <h2 className="text-sm font-semibold text-[#17191C]">Sesión y autenticación</h2>
+            {!auth.configured ? (
+              <p className="text-xs text-[#6B7280] leading-relaxed">
+                Supabase Auth está integrado y listo para activarse al definir{' '}
+                <span className="font-mono text-[11px]">VITE_SUPABASE_URL</span> y{' '}
+                <span className="font-mono text-[11px]">VITE_SUPABASE_PUBLISHABLE_KEY</span>.
+                Mientras tanto sigues operando con el perfil local.
+              </p>
+            ) : auth.user ? (
+              <div className="space-y-3">
+                <div className="text-xs text-[#4B5563] space-y-1">
+                  <div className="font-medium text-[#17191C]">{auth.user.email}</div>
+                  <div className="text-[11px] font-mono text-[#8A9099] truncate">
+                    ID: {auth.user.id}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={authBusy}
+                  onClick={async () => {
+                    setAuthBusy(true);
+                    const res = await auth.signOut();
+                    setAuthFeedback({ ok: res.ok, message: res.message });
+                    setAuthBusy(false);
+                  }}
+                  className={secondaryBtnCls}
+                >
+                  Cerrar sesión
+                </button>
+              </div>
+            ) : (
+              <form onSubmit={handleAuthSubmit} className="space-y-3">
+                <div className="flex items-center gap-3 text-xs border-b border-[#EEF0F3] pb-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode('signin');
+                      setAuthFeedback(null);
+                    }}
+                    className={`font-medium cursor-pointer ${
+                      authMode === 'signin' ? 'text-[#17191C]' : 'text-[#8A9099]'
+                    }`}
+                  >
+                    Iniciar sesión
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode('signup');
+                      setAuthFeedback(null);
+                    }}
+                    className={`font-medium cursor-pointer ${
+                      authMode === 'signup' ? 'text-[#17191C]' : 'text-[#8A9099]'
+                    }`}
+                  >
+                    Crear cuenta
+                  </button>
+                </div>
+
+                {authMode === 'signup' && (
+                  <input
+                    type="text"
+                    placeholder="Nombre completo"
+                    className={inputCls}
+                    value={authName}
+                    onChange={(e) => setAuthName(e.target.value)}
+                  />
+                )}
+                <input
+                  type="email"
+                  required
+                  placeholder="Correo electrónico"
+                  className={inputCls}
+                  value={authEmail}
+                  onChange={(e) => setAuthEmail(e.target.value)}
+                />
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  placeholder="Contraseña (mín. 6 caracteres)"
+                  className={inputCls}
+                  value={authPassword}
+                  onChange={(e) => setAuthPassword(e.target.value)}
+                />
+                <div className="flex items-center justify-between gap-2">
+                  <button type="submit" disabled={authBusy} className={primaryBtnCls}>
+                    {authMode === 'signin' ? 'Entrar' : 'Registrarme'}
+                  </button>
+                  {authMode === 'signin' && (
+                    <button
+                      type="button"
+                      disabled={authBusy}
+                      onClick={handleResetPassword}
+                      className="text-[11px] text-[#6B7280] hover:text-[#17191C] cursor-pointer"
+                    >
+                      Recuperar clave
+                    </button>
+                  )}
+                </div>
+              </form>
+            )}
+            {authFeedback && (
+              <p
+                className={`text-[11px] leading-relaxed ${
+                  authFeedback.ok ? 'text-[#15803D]' : 'text-[#B45309]'
+                }`}
+              >
+                {authFeedback.message}
+              </p>
+            )}
           </div>
 
           <div className="bg-white border border-[#E6E8EC] rounded-2xl p-5 space-y-3">
@@ -173,6 +369,8 @@ export function SettingsModule({
           </div>
         </div>
       </div>
+
+      <SaasOrganizationPanel />
 
       <ConfirmDialog
         open={resetOpen}
