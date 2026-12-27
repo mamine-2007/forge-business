@@ -114,6 +114,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_companies_join_code_hash
   WHERE worker_join_code_hash IS NOT NULL
     AND worker_join_code_enabled = true;
 
+DROP TRIGGER IF EXISTS trg_companies_updated_at ON public.companies;
 CREATE TRIGGER trg_companies_updated_at
   BEFORE UPDATE ON public.companies
   FOR EACH ROW
@@ -143,6 +144,7 @@ CREATE INDEX IF NOT EXISTS idx_profiles_email
 CREATE INDEX IF NOT EXISTS idx_profiles_active_company
   ON public.profiles (active_company_id);
 
+DROP TRIGGER IF EXISTS trg_profiles_updated_at ON public.profiles;
 CREATE TRIGGER trg_profiles_updated_at
   BEFORE UPDATE ON public.profiles
   FOR EACH ROW
@@ -204,6 +206,7 @@ CREATE INDEX IF NOT EXISTS idx_memberships_company_status
 CREATE INDEX IF NOT EXISTS idx_memberships_company_role
   ON public.company_memberships (company_id, role_key);
 
+DROP TRIGGER IF EXISTS trg_memberships_updated_at ON public.company_memberships;
 CREATE TRIGGER trg_memberships_updated_at
   BEFORE UPDATE ON public.company_memberships
   FOR EACH ROW
@@ -231,6 +234,7 @@ CREATE TABLE IF NOT EXISTS public.member_compensation (
 CREATE INDEX IF NOT EXISTS idx_compensation_company
   ON public.member_compensation (company_id);
 
+DROP TRIGGER IF EXISTS trg_compensation_updated_at ON public.member_compensation;
 CREATE TRIGGER trg_compensation_updated_at
   BEFORE UPDATE ON public.member_compensation
   FOR EACH ROW
@@ -288,6 +292,7 @@ CREATE INDEX IF NOT EXISTS idx_invitations_requested_by
   ON public.employee_invitations (requested_by)
   WHERE requested_by IS NOT NULL;
 
+DROP TRIGGER IF EXISTS trg_invitations_updated_at ON public.employee_invitations;
 CREATE TRIGGER trg_invitations_updated_at
   BEFORE UPDATE ON public.employee_invitations
   FOR EACH ROW
