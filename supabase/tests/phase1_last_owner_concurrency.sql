@@ -182,14 +182,37 @@ BEGIN;
 DO $$
 DECLARE
   v_fn_def TEXT;
+  v_prosecdef BOOLEAN;
+  v_proconfig TEXT[];
+  v_search_path_cfg TEXT;
   v_has_trigger BOOLEAN;
 BEGIN
-  -- 1. acquire_company_lock must exist and use pg_advisory_xact_lock + hashtextextended
+  -- 1. acquire_company_lock must exist, use pg_advisory_xact_lock + hashtextextended,
+  --    be SECURITY DEFINER (prosecdef = true), and lock search_path to empty in pg_proc.proconfig.
   SELECT pg_get_functiondef('private.acquire_company_lock(uuid)'::regprocedure)
   INTO v_fn_def;
   ASSERT v_fn_def ILIKE '%pg_advisory_xact_lock%', 'acquire_company_lock missing pg_advisory_xact_lock';
   ASSERT v_fn_def ILIKE '%hashtextextended%', 'acquire_company_lock missing hashtextextended';
-  ASSERT v_fn_def ILIKE '%search_path = ''''%' OR v_fn_def ILIKE '%search_path=''''%', 'acquire_company_lock missing locked search_path';
+
+  SELECT p.prosecdef, p.proconfig
+  INTO v_prosecdef, v_proconfig
+  FROM pg_proc p
+  WHERE p.oid = 'private.acquire_company_lock(uuid)'::regprocedure;
+
+  ASSERT v_prosecdef IS TRUE,
+    format('acquire_company_lock is not SECURITY DEFINER (prosecdef=%s, proconfig=%s)', v_prosecdef, v_proconfig);
+
+  SELECT cfg
+  INTO v_search_path_cfg
+  FROM pg_catalog.unnest(coalesce(v_proconfig, ARRAY[]::text[])) AS cfg
+  WHERE cfg LIKE 'search_path=%'
+  LIMIT 1;
+
+  ASSERT v_search_path_cfg IS NOT NULL,
+    format('acquire_company_lock has no search_path in proconfig (proconfig=%s)', v_proconfig);
+
+  ASSERT v_search_path_cfg IN ('search_path=""', 'search_path=', 'search_path='''''),
+    format('acquire_company_lock search_path is not empty (actual=%s, proconfig=%s)', v_search_path_cfg, v_proconfig);
 
   -- 2. prevent_last_owner_loss must invoke acquire_company_lock AND protect REPEATABLE READ
   SELECT pg_get_functiondef('private.prevent_last_owner_loss()'::regprocedure)
